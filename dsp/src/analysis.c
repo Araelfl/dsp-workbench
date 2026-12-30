@@ -24,7 +24,6 @@ void dspw_freqz(const dspw_filter *f, const double *freq_hz, size_t n,
 {
     if (!f || !freq_hz)
         return;
-    double prev = 0.0, offset = 0.0;
     for (size_t i = 0; i < n; ++i) {
         /* Half angle om/2 = pi r. Above r = 1/4 use the complement pi (1/2 - r), exact
          * by Sterbenz, so cos(om/2) keeps full relative precision near Nyquist. */
@@ -39,7 +38,10 @@ void dspw_freqz(const dspw_filter *f, const double *freq_hz, size_t n,
         }
         const int near_pi = c * c < s * s;
         double log_mag = 0.0; /* sum of log10 |H_k|, avoids under/overflow of the product */
-        double phase = 0.0;   /* the common factor e^{-j om} cancels in every N_k / D_k */
+        /* The common factor e^{-j om} cancels in every N_k / D_k. Each remaining phasor has
+         * Im = (c0 - c2) sin om, of constant sign for 0 < om < pi, so no atan2 below crosses
+         * its branch cut and the sum is the continuous phase on [0, fs/2] for any grid. */
+        double phase = 0.0;
         int zero = 0;
         for (int k = 0; k < f->n_sections; ++k) {
             const dspw_biquad *b = &f->sos[k];
@@ -57,12 +59,8 @@ void dspw_freqz(const dspw_filter *f, const double *freq_hz, size_t n,
             const double db = 20.0 * log_mag;
             mag_db[i] = (zero || db < DSPW_DB_FLOOR) ? DSPW_DB_FLOOR : db;
         }
-        if (phase_rad) {
-            if (i > 0)
-                offset -= 2.0 * DSPW_PI * round((phase + offset - prev) / (2.0 * DSPW_PI));
-            prev = phase + offset;
-            phase_rad[i] = prev;
-        }
+        if (phase_rad)
+            phase_rad[i] = phase;
     }
 }
 

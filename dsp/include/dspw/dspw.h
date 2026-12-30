@@ -62,9 +62,9 @@ dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order)
 
 /* Frequency response at n frequencies freq_hz[i] (Hz, any order, any value).
  * mag_db[i] = 20 log10 |H|, floored at DSPW_DB_FLOOR.
- * phase_rad[i] = arg H, unwrapped along the array index (meaningful when freq_hz
- * is monotonic and dense enough that true phase steps are < pi between samples).
- * Either output may be NULL. */
+ * phase_rad[i] = arg H as the sum of per-section phases: a continuous function of f on
+ * [0, fs/2], independent of the grid (no unwrapping, no density requirement). Outside
+ * [0, fs/2] each section contributes its principal value. Either output may be NULL. */
 void dspw_freqz(const dspw_filter *f, const double *freq_hz, size_t n,
                 double *mag_db, double *phase_rad);
 
