@@ -77,6 +77,21 @@ void dspwApplyTheme(QApplication &app)
     app.setPalette(p);
 }
 
+std::vector<double> dspwFrequencyGrid(double fs, double fc)
+{
+    // Linear grid merged with a log grid from fc/1000: the log part keeps the transition
+    // band resolved when fc << fs. Nyquist itself is excluded (zero of H).
+    std::vector<double> fr;
+    fr.reserve(2 * kFreqPoints);
+    const double fLo = 1e-3 * fc, ratio = std::log(0.5 * fs / fLo);
+    for (int i = 0; i < kFreqPoints; ++i) {
+        fr.push_back(0.5 * fs * i / kFreqPoints);
+        fr.push_back(fLo * std::exp(ratio * i / kFreqPoints));
+    }
+    std::sort(fr.begin(), fr.end());
+    return fr;
+}
+
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
     setWindowTitle(QStringLiteral("DSP Workbench"));
@@ -218,16 +233,7 @@ void MainWindow::recompute()
     }
 
     // Frequency response on [0, fs/2): Nyquist itself is a zero of H (undefined phase).
-    // Linear grid merged with a log grid from fc/1000: the log part keeps the transition
-    // band resolved (and phase steps < pi for unwrapping) when fc << fs.
-    std::vector<double> fr;
-    fr.reserve(2 * kFreqPoints);
-    const double fLo = 1e-3 * fc, ratio = std::log(0.5 * fs / fLo);
-    for (int i = 0; i < kFreqPoints; ++i) {
-        fr.push_back(0.5 * fs * i / kFreqPoints);
-        fr.push_back(fLo * std::exp(ratio * i / kFreqPoints));
-    }
-    std::sort(fr.begin(), fr.end());
+    const std::vector<double> fr = dspwFrequencyGrid(fs, fc);
     const int nf = int(fr.size());
     std::vector<double> db(nf), ph(nf);
     dspw_freqz(&f, fr.data(), fr.size(), db.data(), ph.data());

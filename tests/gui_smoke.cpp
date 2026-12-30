@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// GUI smoke test (QT_QPA_PLATFORM=offscreen): drives the real MainWindow through
-// typical and extreme parameters, checks the reported status and saves screenshots.
+// GUI smoke and regression test (QT_QPA_PLATFORM=offscreen): drives the real MainWindow
+// through typical and extreme parameters, checks the reported summary, render time and
+// plot output, and saves screenshots.
 #include "MainWindow.h"
+#include "PlotWidget.h"
 
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QImage>
 #include <QPixmap>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+
+static int failures = 0;
+static void check(bool ok, const char *what)
+{
+    std::printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
+    failures += !ok;
+}
 
 int main(int argc, char **argv)
 {
@@ -26,30 +38,69 @@ int main(int argc, char **argv)
         const char *png;    // screenshot name or nullptr
     };
     const Case cases[] = {
-        { 48000, 1000, 4, "STABLE", "gui_default.png" },
-        { 48000, 23999.999, 8, "STABLE", "gui_near_nyquist.png" },
-        { 1, 0.001, 32, "STABLE", "gui_order32.png" },
-        { 48000, 1000, 1, "STABLE", nullptr },
-        { 44100, 11025, 5, "STABLE", nullptr },
-        { 1e9, 1, 32, "UNSTABLE", "gui_unstable.png" },
-        { 48000, 1e9, 4, "STABLE", nullptr }, // fc clamped below Nyquist by the spin box
+        { 48000, 1000, 4, "status    STABLE", "gui_default.png" },
+        { 48000, 23999.999, 8, "status    STABLE", "gui_near_nyquist.png" },
+        { 1, 0.001, 32, "status    STABLE", "gui_order32.png" },
+        { 48000, 1000, 1, "status    STABLE", nullptr },
+        { 44100, 11025, 5, "status    STABLE", nullptr },
+        { 1e9, 1, 32, "status    UNSTABLE", "gui_unstable.png" },
+        { 48000, 1e9, 4, "status    STABLE", nullptr }, // fc clamped below Nyquist by the spin box
+        // Regression (validation.md, issue 5): max|p| = 1 - 6e-12, so the decay length
+        // ln(1e-6)/ln(r) ~ 2e12 exceeds INT_MAX; it must clamp to 65536, not overflow.
+        { 1e9, 0.001, 1, "time resp 65536 samples", nullptr },
     };
-    int failures = 0;
+    char msg[256];
     for (const Case &c : cases) {
+        w.setParameters(c.fs, c.fc, c.order);
+        // Regression (validation.md, issue 4): wide-pen polylines took seconds per frame
+        // on dense ringing traces. Render synchronously and bound the time.
         QElapsedTimer t;
         t.start();
-        w.setParameters(c.fs, c.fc, c.order);
-        w.repaint(); // synchronous paint so the timing includes rendering
-        const QString s = w.summaryText();
-        const bool ok = s.contains(QString::fromLatin1(" ") + c.expect);
-        std::printf("fs=%g fc=%g N=%d: %s (%lld ms)\n", c.fs, c.fc, c.order, ok ? "ok" : "FAIL",
-                    static_cast<long long>(t.elapsed()));
-        if (!ok) {
-            ++failures;
-            std::printf("%s\n", qPrintable(s));
-        }
+        const QPixmap shot = w.grab();
+        const qint64 ms = t.elapsed();
+        const bool ok = w.summaryText().contains(QString::fromLatin1(c.expect));
+        std::snprintf(msg, sizeof msg, "fs=%g fc=%g N=%d: summary has \"%s\"", c.fs, c.fc,
+                      c.order, c.expect);
+        check(ok, msg);
+        if (!ok)
+            std::printf("%s\n", qPrintable(w.summaryText()));
+        std::snprintf(msg, sizeof msg, "fs=%g fc=%g N=%d: rendered in %lld ms (< 1500)", c.fs, c.fc,
+                      c.order, static_cast<long long>(ms));
+        check(ms < 1500, msg);
         if (c.png)
-            w.grab().save(out.filePath(QString::fromLatin1(c.png)));
+            shot.save(out.filePath(QString::fromLatin1(c.png)));
+    }
+
+    // Regression (validation.md, issue 3): subnormal data made the tick labels ~320
+    // characters wide and the plot drew nothing at all, not even its frame.
+    {
+        PlotWidget p;
+        p.resize(400, 300);
+        QVector<QPointF> pts;
+        for (int i = 0; i < 50; ++i)
+            pts.push_back({ double(i), 1e-310 * i });
+        p.setSeries({ { QStringLiteral("subnormal"), pts, Qt::yellow, PlotWidget::Style::Line } });
+        const QImage img = p.grab().toImage();
+        const QRgb bg = p.palette().color(QPalette::Base).rgb();
+        int drawn = 0;
+        for (int y = 0; y < img.height(); ++y)
+            for (int x = 0; x < img.width(); ++x)
+                drawn += img.pixel(x, y) != bg;
+        std::snprintf(msg, sizeof msg, "subnormal data: %d non-background pixels (> 2000)", drawn);
+        check(drawn > 2000, msg);
+    }
+
+    // Regression (validation.md, issue 6): a linear grid alone put ~4 points in the
+    // transition band of fc = fs/1000; the log part must resolve it.
+    {
+        const double fs = 1.0, fc = 1e-3;
+        const std::vector<double> g = dspwFrequencyGrid(fs, fc);
+        const long in_band = std::count_if(g.begin(), g.end(),
+                                           [&](double f) { return f >= 0.5 * fc && f <= 2.0 * fc; });
+        const bool sane = std::is_sorted(g.begin(), g.end()) && g.front() == 0.0 && g.back() < 0.5 * fs;
+        std::snprintf(msg, sizeof msg, "grid fc/fs=1e-3: %ld points in [fc/2, 2fc] (>= 100), sorted, in [0, fs/2)",
+                      in_band);
+        check(in_band >= 100 && sane, msg);
     }
     return failures != 0;
 }

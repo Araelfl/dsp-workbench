@@ -13,8 +13,10 @@ option(DSPW_BUILD_GUI "Build the Qt 6 graphical application" ON)
 option(DSPW_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 if(DSPW_SANITIZE)
-  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
-  add_link_options(-fsanitize=address,undefined)
+  # float-cast-overflow is not part of "undefined" in GCC/Clang; it guards double -> int.
+  add_compile_options(-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer
+                      -fno-sanitize-recover=all)
+  add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
 include(CTest)

@@ -3,6 +3,8 @@
 
 #include <QMainWindow>
 
+#include <vector>
+
 class QApplication;
 class QDoubleSpinBox;
 class QLabel;
@@ -12,6 +14,9 @@ class PlotWidget;
 
 // Fusion style + dark palette shared by the application and the GUI smoke test.
 void dspwApplyTheme(QApplication &app);
+
+// Sorted frequencies [Hz] in [0, fs/2) at which the response plots are evaluated.
+std::vector<double> dspwFrequencyGrid(double fs, double fc);
 
 class MainWindow : public QMainWindow {
 public:
