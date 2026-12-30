@@ -1,0 +1,78 @@
+# DSP Workbench
+
+An interactive bench for designing and analysing digital filters, aimed at
+students and engineers working in digital signal processing.
+
+Version 0.1.0 designs **Butterworth low-pass** filters by the bilinear transform
+with prewarping, realises them as second-order sections (SOS) and shows:
+
+* magnitude response (dB) and unwrapped phase response (degrees),
+* pole-zero map in the z-plane with the unit circle,
+* impulse and step responses,
+* stability status, max |p|, gain at DC and at fc,
+* the SOS coefficients with 17 significant digits (exact double round-trip).
+
+Plots update as soon as sampling frequency, cutoff or order change.
+
+The numerical core is a dependency-free **C17 library** (`dsp/`) that does no
+dynamic allocation, so it can be reused in other programs and on embedded targets.
+The desktop application uses **Qt 6 Widgets**.
+
+## Quick start
+
+```bash
+sudo apt install build-essential cmake ninja-build qt6-base-dev
+cmake --preset release && cmake --build --preset release
+ctest --preset release
+./build/release/app/dsp-workbench
+```
+
+Details: [docs/building.md](docs/building.md).
+
+## Using the engine from C
+
+```c
+#include "dspw/dspw.h"
+
+dspw_filter f;
+dspw_status s = dspw_butter_lowpass(&f, 48000.0, 1000.0, 4);
+if (s != DSPW_OK)
+    fprintf(stderr, "%s\n", dspw_status_string(s));
+
+dspw_state st;
+dspw_state_reset(&st);
+dspw_process(&f, &st, in, out, n);   /* in-place allowed */
+```
+
+## Documentation
+
+| Document | Content |
+|---|---|
+| [docs/math.md](docs/math.md) | Equations, assumptions and numerical limits of every engine function |
+| [docs/architecture.md](docs/architecture.md) | Modules, dependencies, design rules, tests |
+| [docs/building.md](docs/building.md) | Linux build, presets, options |
+| [docs/validation.md](docs/validation.md) | What has actually been verified, and how |
+| [docs/roadmap.md](docs/roadmap.md) | Planned features |
+
+## Accuracy
+
+The design is checked against closed-form Butterworth properties for every order
+from 1 to 32 (`tests/test_dsp.c`), and against `scipy.signal` as an independent
+reference (`tests/reference_scipy.py`). Python and scipy are used only by the tests.
+Designs whose coefficients cannot be represented stably in double precision
+(cutoff within about 3·10⁻⁹·fs of DC or Nyquist) are rejected with
+`DSPW_E_UNSTABLE`, not silently returned. See [docs/math.md §9](docs/math.md#9-numerical-limitations).
+
+## Contributing
+
+Contributions are welcome. Please:
+
+1. Keep `dsp/` free of Qt and of dynamic allocation. Plain C17 only.
+2. Give every new engine function its equations in `docs/math.md` and a test in
+   `tests/` (closed-form property, or comparison in `reference_scipy.py`).
+3. Build with the `asan` preset and run `ctest` before sending a change.
+4. Record anything you verified by hand in `docs/validation.md`.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
