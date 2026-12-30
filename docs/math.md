@@ -119,12 +119,19 @@ Outputs:
 * `mag_db = 20 Σ_k (log₁₀|N_k| − log₁₀|D_k|)`, accumulated as a sum of logs
   (no under/overflow of the product). Exact zeros (`f = fs/2`) and values below
   −400 dB are reported as `DSPW_DB_FLOOR = −400`.
-* `phase_rad = Σ_k (atan2(N_k) − atan2(D_k))`, then unwrapped along the array:
-  `φ_i ← φ_i − 2π·round((φ_i − φ_{i−1})/2π)`. **Hypothesis:** the
-  frequencies are monotonic and dense enough that the true phase changes by
-  less than π between neighbours. The GUI merges a linear grid with a
-  logarithmic one starting at `fc/1000`, which keeps this true down to the
-  smallest cutoffs it allows.
+* `phase_rad = Σ_k (atan2(Im N_k, Re N_k) − atan2(Im D_k, Re D_k))`, with no
+  unwrapping. Each phasor above has `Im = 2(c₀ − c₂) s c = (c₀ − c₂) sin ω`, which
+  keeps one sign for `0 < ω < π`. So no `atan2` crosses its branch cut inside the
+  band, and the sum is the **continuous phase on `[0, fs/2]` for any frequency grid**,
+  however coarse. Each point depends only on its own frequency (unit-tested).
+  Outside `[0, fs/2]` the sign of `sin ω` changes, and each section contributes its
+  principal value.
+
+  Version 0.1.0 unwrapped the sum along the array (`φ_i ← φ_i − 2π·round(…)`).
+  That rule assumes phase steps below π between neighbours. On coarse grids
+  (for example the transition band of fc = 10 Hz, fs = 48 kHz, falling between two
+  points of a 2048-point linear grid) it inserted false 2π jumps into a phase that
+  was already continuous. It was removed.
 
 ## 6. Poles and zeros
 
@@ -138,9 +145,13 @@ The numerator `g(1, 2, 1)` has discriminant exactly 0 in floating point
 (`(2g)² = 4·g·g` exactly, scaling by 4 is exact), so the zeros are returned
 as exactly `−1`. The tests assert bit equality.
 
-Pole positions are ill-conditioned for clustered poles: an `ε` perturbation of
-`a₁, a₂` moves a pole near `z = 1` by `O(√ε)` along the circle. The reference
-test therefore scales its pole tolerance with the distance of the poles to `z = 1`.
+Pole positions are ill-conditioned for clustered poles. To first order a
+perturbation `(δa₁, δa₂)` moves a pole of a conjugate pair by
+`|δa₁ p + δa₂| / |p − p̄|`, so poles close to the real axis (near `z = 1` for small
+fc/fs, near `z = −1` near Nyquist) move by `ε/(2|Im p|)` and not by `ε`. The reference
+test uses exactly this sensitivity as its pole tolerance. Every computed pole also
+satisfies the backward-stability residual
+`|p² + a₁p + a₂| ≤ 8ε(|p|² + |a₁||p| + |a₂|)` (unit-tested).
 
 ## 7. Stability
 
@@ -149,8 +160,11 @@ iff (Jury / Schur–Cohn stability triangle)
 
     |a₂| < 1   and   |a₁| < 1 + a₂.
 
-The second condition is evaluated as `|a₁| − a₂ < 1`: near the boundary
-(`a₂ → 1`, `|a₁| → 2`) the subtraction is exact, while `1 + a₂` would round.
+The second condition is evaluated as `|a₁| − a₂ < 1`. Near the boundary
+(`a₂ → 1`, `|a₁| → 2`) the subtraction is exact, while `1 + a₂` rounds. Rounding is
+monotone, so both forms are conservative: neither ever reports an unstable section as
+stable. The rounded form can report a stable one as unstable, though: for
+`a₁ = −1.75, a₂ = 0.75 + 2⁻⁵³`, `1 + a₂` rounds to `1.75 = |a₁|` (regression test).
 NaN coefficients fail the test. `dspw_butter_lowpass` returns `DSPW_E_UNSTABLE`
 if any stored section fails, and the coefficients are left in the struct for
 inspection.
@@ -165,17 +179,18 @@ Each section runs in transposed direct form II (two state variables):
 
 Impulse response `h[n]`: input `δ[n]`, zero state. Step response `s[n]`:
 input `u[n]`, zero state. Consequently `s[n] = Σ_{m≤n} h[m]` and
-`Σ h = H(1) = 1`. Both identities are unit-tested to 10⁻¹².
+`Σ h = H(1) = 1`. Both identities are unit-tested to 10⁻¹² (observed 2·10⁻¹⁵ over
+8192 samples). On the same coefficients, the output is bit-identical to
+`scipy.signal.sosfilt`.
 
 ## 9. Numerical limitations
 
 | Condition | Effect | Engine behaviour |
 |---|---|---|
-| `fc/fs → 0` | `1 + a₁ + a₂ = 4w²/d ≈ 4w²` must be represented by coefficients of magnitude ≈ 2 with absolute error ≈ ε. Relative error of each section's DC gain ≈ ε/w². | Accuracy of the realised response degrades as `1/w²` (unit-test tolerance `8.69·n_sections·4ε/w²` dB). At about `fc/fs < 2.5·10⁻⁹` (N ≥ 2) the stored coefficients are no longer stable: `DSPW_E_UNSTABLE`. |
-| `fc → fs/2` | Mirror image: `1 − a₁ + a₂ ≈ 4/w²`. | Same, with `w` replaced by `1/w`. About `1/2 − fc/fs < 3·10⁻⁹` (N ≥ 2) gives `DSPW_E_UNSTABLE`. |
+| `fc/fs → 0` | `1 + a₁ + a₂ = 4w²/d ≈ 4w²` must be represented by coefficients of magnitude ≈ 2 with absolute error ≈ ε. Relative error of each section's DC gain ≈ ε/w². | Accuracy of the realised response degrades as `1/w²` (bound B(f) below). At about `fc/fs < 2.5·10⁻⁹` (N ≥ 2) the stored coefficients are no longer stable: `DSPW_E_UNSTABLE`. |
+| `fc → fs/2` | Mirror image: `1 − a₁ + a₂ ≈ 4/w²`. Also, `a₁ ≈ 1 − 2/w` carries w only to a relative accuracy of ≈ ε·w/2. So the realised cutoff is defined to about ε·w, and computing `w = tan(π fc/fs)` directly (error ≈ 3ε·w) costs nothing beyond that. | Same, with `w` replaced by `1/w`. About `1/2 − fc/fs < 3·10⁻⁹` (N ≥ 2) gives `DSPW_E_UNSTABLE`. |
 | First order (N = 1) | `a₁ = −(1−w)/(1+w)` stays representable down to `w ≈ ε`. | Stable to `fc/fs ≈ 2·10⁻¹⁷`. |
-| Clustered poles | Pole location error `O(√ε)` relative to coefficient error. | Poles are reported as realised. |
-| Phase unwrapping | Requires a dense frequency grid (§5). | Caller's responsibility. |
+| Clustered poles | Pole location error `ε/(2|Im p|)` (§6). | Poles are reported as realised. |
 
 Measured thresholds (bisection on `fc/fs`, `fs = 1`; the boundary is not
 monotone at the rounding level):
@@ -186,6 +201,31 @@ monotone at the rounding level):
 | 2 | 2.6·10⁻⁹ | 1.9·10⁻⁹ |
 | 8 | 2.8·10⁻⁹ | 2.7·10⁻⁹ |
 | 32 | 2.8·10⁻⁹ | 3.1·10⁻⁹ |
+
+### Test tolerances
+
+Tolerances are first-order error bounds evaluated per design and per frequency, not
+fixed constants. A well-conditioned design is therefore held near ε, and an
+ill-conditioned one gets only the slack its conditioning implies.
+
+* Realised vs ideal (`test_dsp.c`). Every stored coefficient is off by at most
+  `γ = 8ε` relative. `g` only scales a section, and `a₁, a₂` move `|D_k|` by at most
+  `γ(|a₁| + |a₂|)`:
+
+      B(f) = 8.69 dB · [ 8Nε + Σ_k ( γ + γ (|a₁| + |a₂|) / |D_k(e^{jω})| ) ]
+
+  The ideal reference `|H|² = 1/(1 + (tan(πf/fs)/tan(πfc/fs))^{2N})` uses the complement
+  form of tan above `fs/4` and is independent of the engine.
+* Evaluator vs `long double` (`test_dsp.c`): the same coefficients and the same
+  `r = f/fs` (the frequency requested), evaluated in 80-bit precision. The bound is
+  `16ε·T/|P|` per polynomial, where T is the magnitude of the terms actually summed.
+* scipy (`reference_scipy.py`): the same structure, with the numerator term added,
+  because scipy evaluates both polynomials naively.
+
+The fraction of each bound actually used is printed by the tests and recorded in
+validation.md. Each bound was also checked by mutation: deliberate errors of
+10⁻¹²–10⁻¹⁴ relative in a coefficient, the gain, a pole angle or the filtering
+recursion are all detected.
 
 Not covered: single-precision or fixed-point realisations (coefficient
 quantisation, section scaling and ordering for limited headroom, limit

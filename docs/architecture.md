@@ -64,8 +64,8 @@ so there is no threading or caching. `dspw_ui` is a static library so that
 
 | CTest name | What | Needs |
 |---|---|---|
-| `dsp_unit` | closed-form properties, invalid input, extremes, time-domain identities | – |
-| `dsp_reference_scipy` | `ref_dump` output compared with `scipy.signal` | Python 3, numpy, scipy (skipped, exit 77, when missing) |
-| `gui_smoke` | real `MainWindow` (offscreen) through normal and extreme designs; saves screenshots in the build tree | Qt |
+| `dsp_unit` | realised vs ideal response, evaluator vs `long double`, phase limit, stability boundary, invalid input, extremes, time-domain identities; tolerances are conditioning-based bounds (math.md §9) | – |
+| `dsp_reference_scipy` | `ref_dump` output compared with `scipy.signal`, split into design and arithmetic differences | Python 3, numpy, scipy (skipped, exit 77, when missing) |
+| `gui_smoke` | real `MainWindow` (offscreen) through normal and extreme designs; regression checks for render time, subnormal plots, time-response length, frequency grid; saves screenshots in the build tree | Qt |
 
 Python is a test-time dependency only. The product never runs it.
