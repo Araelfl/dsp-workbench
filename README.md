@@ -1,5 +1,7 @@
 # DSP Workbench
 
+[![CI](https://github.com/Araelfl/dsp-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/Araelfl/dsp-workbench/actions/workflows/ci.yml)
+
 An interactive bench for designing and analysing digital filters, aimed at
 students and engineers working in digital signal processing.
 
@@ -18,14 +20,24 @@ The numerical core is a dependency-free **C17 library** (`dsp/`) that does no
 dynamic allocation, so it can be reused in other programs and on embedded targets.
 The desktop application uses **Qt 6 Widgets**.
 
-## Quick start
+## Building
+
+Requirements: a C17/C++17 compiler (GCC or Clang), CMake ≥ 3.21, Ninja, Qt ≥ 6.2.
+On Debian, Ubuntu or Linux Mint:
 
 ```bash
 sudo apt install build-essential cmake ninja-build qt6-base-dev
+git clone https://github.com/Araelfl/dsp-workbench.git && cd dsp-workbench
 cmake --preset release && cmake --build --preset release
 ctest --preset release
 ./build/release/app/dsp-workbench
 ```
+
+* Presets: `debug`, `release`, `asan` (AddressSanitizer + UBSan).
+* Engine only, without Qt: add `-DDSPW_BUILD_GUI=OFF` to the configure step.
+* The reference test against `scipy.signal` needs `python3-numpy python3-scipy`
+  (test time only). Without them it reports *skipped*.
+* CI builds and tests every push on Ubuntu 24.04 (GCC: debug, release, asan; Clang: engine).
 
 Details: [docs/building.md](docs/building.md).
 
