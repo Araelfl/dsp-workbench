@@ -358,9 +358,10 @@ Per-section unity gain keeps each section's internal states at the signal's scal
 
 `b0 = b2` exactly, so the zeros of each section have product exactly 1 and lie on the
 unit circle to the root formula's rounding (≤ 4ε). Their angle carries the rounding of
-c0, ≈ 16ε / sin ω0. The notch depth of the realised filter is therefore finite: at the
-exact f0, `|N_k|` is of the order of ε times its coefficients, so `−300 dB` or so rather
-than `−∞`. Frequencies within ≈ ε/sin ω0 of f0 are not resolved.
+c0, ≈ 16ε / sin ω0. At the computed f0 each `|N_k|` is of the order of ε times its
+coefficients rather than 0. Measured: −283 dB for N = 1, and below the −400 dB reporting
+floor for N ≥ 4, because the N sections multiply. Frequencies within ≈ ε/sin ω0 of f0
+are not resolved.
 
 **Phase.** The numerator phasor of each section is real (`Im = 2(b0 − b2) s c = 0` in the
 evaluator of §5), positive below f0 and negative above. Each section therefore jumps by
