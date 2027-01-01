@@ -204,7 +204,7 @@ static dspw_status cheby(dspw_filter *f, dspw_family family, dspw_type type, dou
     }
 
     *f = r;
-    return dspw_is_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
+    return dspw_realised_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
 }
 
 dspw_status dspw_cheby1(dspw_filter *f, dspw_type type, double fs, double f1, double f2, int order,

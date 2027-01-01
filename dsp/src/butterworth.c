@@ -74,7 +74,7 @@ static dspw_status lowpass_highpass(dspw_filter *f, dspw_type type, double fs, d
     }
 
     *f = r;
-    return dspw_is_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
+    return dspw_realised_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
 }
 
 dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order)
@@ -177,7 +177,7 @@ static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, do
     }
 
     *f = r;
-    return dspw_is_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
+    return dspw_realised_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
 }
 
 dspw_status dspw_butter_bandpass(dspw_filter *f, double fs, double f1, double f2, int order)

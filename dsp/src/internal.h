@@ -4,6 +4,8 @@
 #ifndef DSPW_INTERNAL_H
 #define DSPW_INTERNAL_H
 
+#include "dspw/dspw.h"
+
 #include <math.h>
 
 #define DSPW_PI 3.14159265358979323846
@@ -41,6 +43,15 @@ static inline void dspw_section_eval(double c0, double c1, double c2, double s, 
     *re = near_pi ? (c1 - c0 - c2) + 2.0 * (c0 + c2) * c * c
                   : (c0 + c1 + c2) - 2.0 * (c0 + c2) * s * s;
     *im = 2.0 * (c0 - c2) * s * c;
+}
+
+/* Design result check: the stability triangle on the stored coefficients, and the computed
+ * pole radius < 1. They differ only when a pole is within rounding of |z| = 1 (e.g. a real
+ * pole 1e-22 from -1 that the root formula returns as exactly -1); such a design is reported
+ * as unstable, so that dspw_max_pole_radius of an accepted design is always < 1. */
+static inline int dspw_realised_stable(const dspw_filter *f)
+{
+    return dspw_is_stable(f) && dspw_max_pole_radius(f) < 1.0;
 }
 
 #endif /* DSPW_INTERNAL_H */
