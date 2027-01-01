@@ -45,8 +45,22 @@ LP_HP = [
     (1.0, 1e-3, 32),
     (2e9, 3.3e8, 9),
 ]
+# (fs, (f1, f2), prototype order): ordinary, narrow near DC, wide, near Nyquist, narrow
+# at fs/4, 1 % relative bandwidth, maximum prototype order, non-audio scale.
+BANDS = [
+    (48000.0, (1000.0, 2000.0), n) for n in range(1, 9)
+] + [
+    (48000.0, (10.0, 12.0), 4),
+    (48000.0, (100.0, 20000.0), 5),
+    (48000.0, (23000.0, 23999.0), 6),
+    (48000.0, (11900.0, 12100.0), 8),
+    (1.0, (0.01, 0.0101), 3),
+    (1.0, (0.2, 0.3), 16),
+    (2e9, (1e8, 3e8), 7),
+]
 # (btype, fs, edges, prototype order)
-CASES = [(t, fs, (fc,), n) for t in ("lowpass", "highpass") for fs, fc, n in LP_HP]
+CASES = [(t, fs, (fc,), n) for t in ("lowpass", "highpass") for fs, fc, n in LP_HP] + \
+        [(t, fs, e, n) for t in ("bandpass",) for fs, e, n in BANDS]
 NT = 4096
 failures = 0
 usage_max = {}
@@ -86,7 +100,8 @@ def ideal_abs(btype, fs, edges, n, f, scale=(1.0, 1.0)):
     om = np.tan(np.pi * f / fs)
     w = [np.tan(np.pi * e / fs) * s for e, s in zip(edges, scale)]
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        u = {"lowpass": lambda: om / w[0], "highpass": lambda: w[0] / om}[btype]()
+        u = {"lowpass": lambda: om / w[0], "highpass": lambda: w[0] / om,
+             "bandpass": lambda: (om ** 2 - w[0] * w[-1]) / ((w[-1] - w[0]) * om)}[btype]()
         return 1.0 / np.sqrt(1.0 + np.abs(u) ** (2 * n))
 
 
@@ -165,11 +180,13 @@ for btype, fs, edges, n in CASES:
         sep = 2 * abs(pk.imag) if s[5] != 0 else 1.0
         bound_p.append(3 * GAMMA * (abs(s[4]) * abs(pk) + abs(s[5]) + 1) / max(sep, 1e-300))
     u_p = check("poles", tag, err_p, np.array(bound_p))
-    # Zeros are exact: at z = -1 (LP) or z = +1 (HP), where scipy puts them too.
-    zexp = {"lowpass": -1.0, "highpass": 1.0}[btype]
-    if not (np.all(zz == zexp) and len(zz) == len(p) and np.allclose(z_ref, zexp)):
+    # Zeros are exact: N at z = +1 for HP and BP, the rest at z = -1; scipy agrees.
+    n_p1 = {"lowpass": 0, "highpass": n, "bandpass": n}[btype]
+    ok = len(zz) == len(p) and np.all(zz.imag == 0) and np.all(np.abs(zz.real) == 1)
+    ok = ok and np.sum(zz.real == 1) == n_p1 and np.sum(np.isclose(z_ref, 1)) == n_p1
+    if not ok:
         failures += 1
-        print(f"FAIL {tag}: zeros not exactly at {zexp:+g}")
+        print(f"FAIL {tag}: zeros not exactly at +-1 ({n_p1} at +1 expected)")
 
     f, db, ph = np.array(rows["freq"]).T
     h = 10.0 ** (db / 20.0) * np.exp(1j * ph)
@@ -178,9 +195,12 @@ for btype, fs, edges, n in CASES:
     bnd = section_terms(sos, f, fs)
     # The engine reports |H| below -400 dB as -400 dB (DSPW_DB_FLOOR): compare above it.
     live = db > -400.0
-    # design: two independent roundings of the same ideal filter -> 2 B(f) |H|,
+    # design: two independent roundings of the same ideal filter -> B(f) |H| per side,
     # plus the evaluation error of each side (< B(f) |H| each), plus scipy's cutoff error.
-    bnd_d = 4 * bnd + cutoff_terms(btype, fs, edges, n, f)
+    # Each side's B comes from its own sections: for band-pass scipy pairs the zeros as
+    # (1, 2, 1) and (1, -2, 1), which cancel when evaluated near Nyquist or DC, while ours
+    # are (1, 0, -1).
+    bnd_d = 2 * bnd + 2 * section_terms(sos_ref, f, fs) + cutoff_terms(btype, fs, edges, n, f)
     u_h = check("H design", tag, np.abs(h - h_ref)[live], (bnd_d * np.abs(h_ref))[live])
     # arithmetic: same coefficients, so only evaluation errors (scipy's naive one dominates).
     u_e = check("H arith", tag, np.abs(h - h_same)[live], 2 * (bnd * np.abs(h_same))[live])
@@ -190,10 +210,13 @@ for btype, fs, edges, n in CASES:
     # Reference phase: np.unwrap on a grid dense enough that scipy's phase moves < pi/4
     # between neighbours (asserted), sampled at our frequencies. Unwrapping on our coarse
     # grid would itself be ambiguous where the transition band falls between points.
-    dense = np.unique(np.concatenate([
-        f, np.linspace(0, fs / 2, 200001, endpoint=False),
-        np.geomspace(f1 * 1e-4, fs / 2 * (1 - 1e-12), 200000),          # dense near DC
-        fs / 2 - np.geomspace(fs / 2 * 1e-12, fs / 2 - f1 * 1e-4, 200000)]))  # near Nyquist
+    t_e = np.geomspace(1e-12, 1.0, 50000, endpoint=False)
+    dense = np.unique(np.concatenate(
+        [f, np.linspace(0, fs / 2, 200001, endpoint=False),
+         np.geomspace(f1 * 1e-4, fs / 2 * (1 - 1e-12), 200000),          # dense near DC
+         fs / 2 - np.geomspace(fs / 2 * 1e-12, fs / 2 - f1 * 1e-4, 200000)]  # near Nyquist
+        + [e - e * t_e for e in edges] + [e + (fs / 2 - e) * t_e for e in edges]))  # edges
+    dense = dense[(dense >= 0) & (dense < fs / 2)]
     _, hd = signal.sosfreqz(sos_ref, worN=dense, fs=fs)
     # |H| is monotonic on each side of the band, so the compared region |H| > 1e-5 is one
     # interval; outside it scipy's own phase is rounding noise near the zeros. Unwrap only

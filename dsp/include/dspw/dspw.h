@@ -35,7 +35,8 @@ typedef struct {
 
 typedef enum {
     DSPW_LOWPASS = 0,
-    DSPW_HIGHPASS
+    DSPW_HIGHPASS,
+    DSPW_BANDPASS
 } dspw_type;
 
 /* One section:  H(z) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2).
@@ -45,15 +46,16 @@ typedef struct {
 } dspw_biquad;
 
 /* Cascade of second-order sections (SOS). The overall response is the product of the
- * sections; the gain is distributed so that every section has unity gain in the passband
- * (at DC for low-pass, at Nyquist for high-pass). */
+ * sections. LP and HP sections each have unity gain in the passband (at DC, at Nyquist);
+ * band-pass sections have g = bw / |1 - q_k|^2, which gives the cascade unity gain at the
+ * band centre (docs/math.md, section 11). */
 typedef struct {
     dspw_type type;
     double fs;        /* sampling frequency [Hz] */
-    double fc;        /* -3.0103 dB cutoff frequency [Hz] */
-    double fc2;       /* reserved for band filters; 0 for low-pass and high-pass */
+    double fc;        /* -3.0103 dB cutoff [Hz]; lower band edge f1 for band filters */
+    double fc2;       /* upper -3.0103 dB band edge f2 [Hz]; 0 for low-pass and high-pass */
     int proto_order;  /* order N of the analog Butterworth prototype */
-    int order;        /* final order of H(z), i.e. number of poles (= N for LP/HP) */
+    int order;        /* final order of H(z), i.e. number of poles: N (LP/HP) or 2N (band) */
     int n_sections;   /* ceil(order / 2) */
     dspw_biquad sos[DSPW_MAX_SECTIONS];
 } dspw_filter;
@@ -74,6 +76,12 @@ dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order)
 /* N-th order Butterworth high-pass, same method and error semantics: |H| = 1/sqrt(2) at fc,
  * unity gain at Nyquist, N zeros at z = +1. It has the same poles as the low-pass. */
 dspw_status dspw_butter_highpass(dspw_filter *f, double fs, double fc, int order);
+
+/* Butterworth band-pass from an N-th order prototype (final order 2N, N sections):
+ * -3.0103 dB at f1 and f2 (both prewarped), unity gain of the cascade at the digital centre
+ * f0 = (fs/pi) atan(sqrt(tan(pi f1/fs) tan(pi f2/fs))), N zeros at z = +1 and N at z = -1.
+ * Requires 0 < f1 < f2 < fs/2 and 1 <= N <= DSPW_MAX_ORDER/2; errors as dspw_butter_lowpass. */
+dspw_status dspw_butter_bandpass(dspw_filter *f, double fs, double f1, double f2, int order);
 
 /* Frequency response at n frequencies freq_hz[i] (Hz, any order, any value).
  * mag_db[i] = 20 log10 |H|, floored at DSPW_DB_FLOOR.

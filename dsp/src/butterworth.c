@@ -90,3 +90,97 @@ dspw_status dspw_butter_highpass(dspw_filter *f, double fs, double fc, int order
 {
     return lowpass_highpass(f, DSPW_HIGHPASS, fs, fc, order);
 }
+
+/* Section of a band design from one analog pole q (with its conjugate, or the real pair of an
+ * odd prototype, given as sum S = q1 + q2 and product P = q1 q2 of the two analog poles).
+ * Bilinear map of (q - q1)(q - q2):  d = |1 - q|^2 = 1 - S + P,
+ * a1 = -2 (1 - P) / d,  a2 = (1 + S + P) / d  (docs/math.md, section 11). The caller passes
+ * d, 1 - P and 1 + S + P in cancellation-free forms. */
+static void band_den(dspw_biquad *b, double d, double one_minus_p, double one_plus_s_p)
+{
+    b->a1 = -2.0 * one_minus_p / d;
+    b->a2 = one_plus_s_p / d;
+}
+
+/* Band-pass numerator g (1 - z^-2). The analog band-pass bw^N q^N / prod (q - q_i) maps to
+ * bw^N (1 - z^-2)^N / (prod (1 - q_i) prod (1 - p_i z^-1)), so g = bw / d per section gives
+ * the cascade unity gain at the centre (docs/math.md, section 11). Computed from the analog
+ * poles, not from the rounded a1, a2: normalising on the stored coefficients would turn
+ * their rounding near om0 into a gain error at every frequency. */
+static void bandpass_num(dspw_biquad *b, double bw, double d)
+{
+    b->b0 = bw / d;
+    b->b1 = 0.0;
+    b->b2 = -b->b0;
+}
+
+/* sqrt of x + jy, principal branch, without cancellation. */
+static void csqrt_(double x, double y, double *re, double *im)
+{
+    const double t = sqrt(0.5 * (hypot(x, y) + fabs(x)));
+    if (t == 0.0) {
+        *re = *im = 0.0;
+    } else if (x >= 0.0) {
+        *re = t;
+        *im = y / (2.0 * t);
+    } else {
+        *re = fabs(y) / (2.0 * t);
+        *im = copysign(t, y);
+    }
+}
+
+static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, double f2, int n)
+{
+    if (!f)
+        return DSPW_E_NULL;
+    if (!isfinite(fs) || fs <= 0.0)
+        return DSPW_E_FS;
+    if (!isfinite(f1) || !isfinite(f2) || f1 <= 0.0 || f2 <= f1 || f2 >= 0.5 * fs)
+        return DSPW_E_FC;
+    if (n < 1 || n > DSPW_MAX_ORDER / 2)
+        return DSPW_E_ORDER;
+
+    /* Prewarped edges; the prototype q -> (q^2 + w0^2) / (bw q) puts the -3 dB points at both. */
+    const double w1 = tan_pi(f1 / fs), w2 = tan_pi(f2 / fs);
+    const double bw = w2 - w1, p0 = w1 * w2, w0 = sqrt(p0);
+    dspw_filter r = { .type = type, .fs = fs, .fc = f1, .fc2 = f2, .proto_order = n, .order = 2 * n };
+
+    /* Odd prototype: pole -1 gives q^2 + bw q + p0 = 0, i.e. S = -bw, P = p0 (the two poles
+     * may be real or a conjugate pair; the formulas hold for both). */
+    if (n % 2) {
+        dspw_biquad *b = &r.sos[r.n_sections++];
+        const double d = (1.0 + bw) + p0;
+        band_den(b, d, (1.0 - w0) * (1.0 + w0), (1.0 - bw) + p0);
+        bandpass_num(b, bw, d);
+    }
+
+    /* Each prototype pole s_k in the upper half-plane gives the roots of q^2 - bw s_k q + p0:
+     * q1 (upper half-plane) and q2 = p0 / q1 (lower). The sections are {q1, conj q1} and
+     * {conj q2, q2}; conj q2 = (p0 / |q1|^2) q1 has the angle of q1. */
+    for (int k = n / 2 - 1; k >= 0; --k) {
+        const double theta = 0.5 * DSPW_PI + DSPW_PI * (2.0 * k + 1.0) / (2.0 * n);
+        const double ar = bw * cos(theta), ai = bw * sin(theta); /* bw s_k */
+        double tr, ti;
+        csqrt_((ar - ai) * (ar + ai) - 4.0 * p0, 2.0 * ar * ai, &tr, &ti);
+        /* Root of larger modulus first (no cancellation), the other from the product. */
+        const double sg = ar * tr + ai * ti >= 0.0 ? 1.0 : -1.0;
+        const double q1r = 0.5 * (ar + sg * tr), q1i = 0.5 * (ai + sg * ti);
+        const double m2 = q1r * q1r + q1i * q1i, sc = p0 / m2;
+        const double qs[2][2] = { { q1r, fabs(q1i) }, { sc * q1r, sc * fabs(q1i) } };
+        for (int j = 0; j < 2; ++j) {
+            const double qr = qs[j][0], qi = qs[j][1], m = hypot(qr, qi);
+            dspw_biquad *b = &r.sos[r.n_sections++];
+            const double d = (1.0 - qr) * (1.0 - qr) + qi * qi;
+            band_den(b, d, (1.0 - m) * (1.0 + m), (1.0 + qr) * (1.0 + qr) + qi * qi);
+            bandpass_num(b, bw, d);
+        }
+    }
+
+    *f = r;
+    return dspw_is_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
+}
+
+dspw_status dspw_butter_bandpass(dspw_filter *f, double fs, double f1, double f2, int order)
+{
+    return band(f, DSPW_BANDPASS, fs, f1, f2, order);
+}

@@ -10,6 +10,8 @@ Notation: `fs` sampling frequency [Hz], `fc` cutoff [Hz], `N` order,
 ## 1. Scope and assumptions
 
 * Butterworth **low-pass** and **high-pass** (§10), `1 ≤ N ≤ 32`, `0 < fc < fs/2` (open interval).
+* Butterworth **band-pass** (§11) from a prototype of order `1 ≤ N ≤ 16`: final order `2N`,
+  `0 < f1 < f2 < fs/2`.
 * All arithmetic is IEEE-754 binary64 (`double`), round-to-nearest.
 * The realised filter is the cascade of second-order sections whose
   coefficients are stored in `dspw_filter`. Analysis functions (§5–§7) work
@@ -260,6 +262,74 @@ the numerator phasor is `0 + 0j`, and the phase value returned there is not the 
 Limitations are those of the low-pass (same denominators, same stability thresholds).
 The stopband is now on the DC side, so the level there depends on w directly; see the
 `fc → fs/2` row of §9.
+
+## 11. Band-pass
+
+Edges prewarped separately, `w1 = tan(π f1/fs)`, `w2 = tan(π f2/fs)`, and
+
+    B = w2 − w1,   P0 = w1 w2,   w0 = √P0.
+
+The analog transform `q → (q² + P0) / (B q)` applied to the normalised prototype gives
+
+    |H(e^{jω})|² = 1 / (1 + x^{2N}),   x = (Ω² − P0) / (B Ω),   Ω = tan(ω/2).
+
+So `|H| = −3.0103 dB` exactly at f1 and f2 (x = ∓1), and `|H| = 1` with phase 0 at the
+digital centre `f0 = (fs/π) atan(w0)`. This is the geometric mean of the prewarped edges,
+not of f1 and f2. The filter has `2N` poles, N zeros at `z = +1` (from `q = 0`) and N at
+`z = −1` (from `q = ∞`).
+
+**Poles.** Each prototype pole `s_k` gives the two roots of `q² − B s_k q + P0 = 0`. With
+`a = B s_k` and `r = √(a² − 4 P0)` (complex square root, principal branch):
+
+* the root of larger modulus is `q1 = (a ± r)/2`, with the sign of `Re(conj(a) r)`, so the
+  two terms never cancel;
+* the other root comes from the product, `q2 = P0 / q1`.
+
+For `s_k` in the upper half-plane, q1 is in the upper half-plane and q2 in the lower. The
+two sections are `{q1, conj q1}` and `{conj q2, q2}`. `conj q2 = (P0/|q1|²) q1` has the
+angle of q1, so only one complex division is needed. For odd N the real pole `s = −1`
+gives `q² + B q + P0`, i.e. `S = −B`, `P = P0` in the formulas below. Those two poles are
+real when `B > 2 w0` and complex otherwise; the formulas hold in both cases.
+
+**Sections.** The bilinear map of `(q − q1)(q − q2)`, with sum S and product P, is
+
+    d = |1 − q|² = 1 − S + P,   a1 = −2 (1 − P)/d,   a2 = (1 + S + P)/d.
+
+For a conjugate pair, `1 − P = (1 − |q|)(1 + |q|)`, and d and `d a2` are sums of squares.
+For the odd section, `1 − P0 = (1 − w0)(1 + w0)`. None of these cancels.
+
+**Numerators.** The analog band-pass is `B^N q^N / ∏(q − q_i)`. Under the bilinear map
+`q = (1 − z⁻¹)/(1 + z⁻¹)`, each factor `B q / (q − q_i)(q − q_j)` of a section becomes
+
+    H_k(z) = g_k (1 − z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²),   g_k = B / d_k.
+
+The gains come from the analog poles. They are not recomputed from the stored a1, a2 at
+`ω0`: that normalisation was tried, and it turns the rounding of a1, a2 near `ω0`
+(relative to `|D_k(ω0)|`, small for narrow bands) into a gain error at every frequency.
+The unit test measured 1.4·10⁴ times the bound with it. Individual sections are not unity
+gain at f0, only the cascade is. Numerators are exact multiples of g, so the zeros are
+bit-exactly at ±1.
+
+**Phase.** Near DC each `(1 − z⁻²)` contributes `+π/2`, so the phase runs from `+N·90°`
+(f → 0⁺) through 0 at f0 to `−N·90°` (f → fs/2⁻). Every numerator phasor is
+`2g sin ω · (sin ω + j cos ω)`, continuous on (0, fs/2), so the per-section sum stays
+continuous as in §5. At exactly f = 0 or fs/2 the response is 0 and the phase value
+returned there is not the limit.
+
+**Limitations.**
+
+| Condition | Effect |
+|---|---|
+| Narrow band, `B ≪ w0` | The poles lie at a distance ∝ B from the unit circle, and the stored a1, a2 carry them only to ≈ ε relative. Measured at `f1 = fs/4`: `f2 − f1` of 1 ulp works for N = 1 and gives `DSPW_E_UNSTABLE` for N = 16; `f2/f1 − 1 = 4·10⁻¹²` works for N = 16. |
+| Edge rounding | w1 and w2 are each known to ≈ 4ε relative, and x moves by ≈ `4ε (2 P0/(B Ω) + |x| (w1 + w2)/B)`. For narrow bands the passband shape is ill-conditioned in the edges by a factor of about `w0/B`. This is a property of the specification, not of the algorithm, and the unit bound carries it explicitly. |
+| Edges near DC or Nyquist | As for LP/HP, the poles near z = ±1 round onto the circle. Measured: `f1/fs = 10⁻¹²` works for N = 1 and is unstable for N = 16; `f1/fs = 10⁻¹⁵` is unstable even for N = 1; `f2 = fs/2 − 1 ulp` works for N = 1 and is unstable for N = 16. |
+| Order | `2N ≤ 32`, so `N ≤ 16`. |
+
+**Tests.** The unit bound is that of §9, plus the edge term above. The scipy comparison
+evaluates each side's bound on its own sections. scipy pairs the zeros as `(1, 2, 1)` and
+`(1, −2, 1)`, and evaluating those naively cancels near Nyquist and DC; our `(1, 0, −1)`
+does not. With our sections in both terms, a correct scipy result exceeded the bound by 5×
+near Nyquist.
 
 ## References
 
