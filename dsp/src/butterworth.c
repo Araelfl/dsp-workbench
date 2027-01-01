@@ -17,15 +17,11 @@ const char *dspw_status_string(dspw_status s)
     case DSPW_E_FC: return "cutoffs must be finite, in (0, fs/2), with f1 < f2";
     case DSPW_E_ORDER: return "order must be in [1, 32] (band filters: prototype [1, 16])";
     case DSPW_E_UNSTABLE: return "realised filter is unstable (pole radius rounds to >= 1)";
+    case DSPW_E_RIPPLE: return "ripple Rp / attenuation Rs must be finite and > 0 dB";
+    case DSPW_E_TYPE: return "unknown filter type";
     }
     return "unknown status";
 }
-
-/* tan(pi r) for 0 < r < 1/2 with full relative precision: above r = 1/4 the complement
- * 1/2 - r is exact (Sterbenz), while pi r rounded near pi/2 would give tan a relative error
- * of about eps tan(pi r). The high-pass stopband level is proportional to w^-2N, so that
- * error would show directly there (docs/math.md, section 9). */
-static double tan_pi(double r) { return r > 0.25 ? 1.0 / tan(DSPW_PI * (0.5 - r)) : tan(DSPW_PI * r); }
 
 /* Low-pass and high-pass share the poles: for Butterworth w / s_k = w conj(s_k), and the
  * pole set is closed under conjugation (docs/math.md, section 10). Only numerators and
@@ -45,7 +41,7 @@ static dspw_status lowpass_highpass(dspw_filter *f, dspw_type type, double fs, d
     /* Prewarped cutoff normalised by 2 fs:  w = Wc / (2 fs) = tan(pi fc / fs).
      * Working with q = s / (2 fs) makes the bilinear map z = (1 + q) / (1 - q)
      * independent of fs, so fs never enters the arithmetic beyond this ratio. */
-    const double w = tan_pi(fc / fs);
+    const double w = dspw_tan_pi(fc / fs);
     const int hp = type == DSPW_HIGHPASS;
     const int n_pairs = order / 2;
     dspw_filter r = { .type = type, .fs = fs, .fc = fc, .proto_order = order, .order = order };
@@ -125,21 +121,6 @@ static void bandstop_num(dspw_biquad *b, double P, double p0, double c0, double 
     b->b2 = b->b0;
 }
 
-/* sqrt of x + jy, principal branch, without cancellation. */
-static void csqrt_(double x, double y, double *re, double *im)
-{
-    const double t = sqrt(0.5 * (hypot(x, y) + fabs(x)));
-    if (t == 0.0) {
-        *re = *im = 0.0;
-    } else if (x >= 0.0) {
-        *re = t;
-        *im = y / (2.0 * t);
-    } else {
-        *re = fabs(y) / (2.0 * t);
-        *im = copysign(t, y);
-    }
-}
-
 static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, double f2, int n)
 {
     if (!f)
@@ -152,7 +133,7 @@ static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, do
         return DSPW_E_ORDER;
 
     /* Prewarped edges; the prototype q -> (q^2 + w0^2) / (bw q) puts the -3 dB points at both. */
-    const double w1 = tan_pi(f1 / fs), w2 = tan_pi(f2 / fs);
+    const double w1 = dspw_tan_pi(f1 / fs), w2 = dspw_tan_pi(f2 / fs);
     const double bw = w2 - w1, p0 = w1 * w2, w0 = sqrt(p0);
     const double c0 = (1.0 - w0) * (1.0 + w0) / (1.0 + p0);
     const int bp = type == DSPW_BANDPASS;
@@ -177,7 +158,7 @@ static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, do
         const double theta = 0.5 * DSPW_PI + DSPW_PI * (2.0 * k + 1.0) / (2.0 * n);
         const double ar = bw * cos(theta), ai = bw * sin(theta); /* bw s_k */
         double tr, ti;
-        csqrt_((ar - ai) * (ar + ai) - 4.0 * p0, 2.0 * ar * ai, &tr, &ti);
+        dspw_csqrt((ar - ai) * (ar + ai) - 4.0 * p0, 2.0 * ar * ai, &tr, &ti);
         /* Root of larger modulus first (no cancellation), the other from the product. */
         const double sg = ar * tr + ai * ti >= 0.0 ? 1.0 : -1.0;
         const double q1r = 0.5 * (ar + sg * tr), q1i = 0.5 * (ai + sg * ti);

@@ -4,7 +4,33 @@
 #ifndef DSPW_INTERNAL_H
 #define DSPW_INTERNAL_H
 
+#include <math.h>
+
 #define DSPW_PI 3.14159265358979323846
+
+/* tan(pi r) for 0 < r < 1/2 with full relative precision: above r = 1/4 the complement
+ * 1/2 - r is exact (Sterbenz), while pi r rounded near pi/2 would give tan a relative error
+ * of about eps tan(pi r). The high-pass stopband level is proportional to w^-2N, so that
+ * error would show directly there (docs/math.md, section 9). */
+static inline double dspw_tan_pi(double r)
+{
+    return r > 0.25 ? 1.0 / tan(DSPW_PI * (0.5 - r)) : tan(DSPW_PI * r);
+}
+
+/* sqrt of x + jy, principal branch, without cancellation. */
+static inline void dspw_csqrt(double x, double y, double *re, double *im)
+{
+    const double t = sqrt(0.5 * (hypot(x, y) + fabs(x)));
+    if (t == 0.0) {
+        *re = *im = 0.0;
+    } else if (x >= 0.0) {
+        *re = t;
+        *im = y / (2.0 * t);
+    } else {
+        *re = fabs(y) / (2.0 * t);
+        *im = copysign(t, y);
+    }
+}
 
 /* e^{j om} P(e^{j om}) for P(z) = c0 + c1 z^-1 + c2 z^-2, with s = sin(om/2), c = cos(om/2).
  * Real part (c0 + c2) cos om + c1, written around om = 0 or om = pi so that the
