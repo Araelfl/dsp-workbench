@@ -5,7 +5,7 @@ marked **not run**.
 
 Environment: Linux Mint 27 (x86_64), GCC 15.2.0, Clang 21.1.8, CMake 4.2.3,
 Ninja 1.13.2, Qt 6.10.2, Python 3.14.4, numpy 2.3.5, scipy 1.16.3. Date: 2026-12-30;
-builds, tests and the 0.2.0 section below rerun on 2027-01-01.
+builds, tests and the 0.2.0 and 0.3.0 sections below run on 2027-01-01.
 
 ## Builds
 
@@ -19,6 +19,147 @@ builds, tests and the 0.2.0 section below rerun on 2027-01-01.
 The engine is compiled with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wdouble-promotion`.
 The full C++ build with Clang was not run: this machine's `clang++` cannot find a
 matching `libstdc++` development package.
+
+## Version 0.3.0: Chebyshev type I and II
+
+Equations, gain normalisation and limits: math.md §13. Counts are from the release build.
+Debug, asan and the Clang engine-only build give the same results (see Builds). The
+Butterworth checks are unchanged and give the same fractions of their bounds as in 0.2.0.
+
+**Unit tests (`dsp_unit`).**
+
+* 1428 designs, all `DSPW_OK`:
+  * LP and HP: N ∈ {1…8, 11, 16, 32} × f1/fs ∈ {10⁻³, 0.01, 0.1, 0.25, 0.4, 0.49, 0.499};
+  * BP and BS: N ∈ {1, 2, 3, 4, 5, 8, 16} × 6 bands (0.1–0.2, 1 % relative width
+    0.01–0.0101, fs/4 ± 10⁻⁵, 10⁻³–0.4, 0.2–0.3, 0.45–0.499);
+  * each with Rp ∈ {0.01, 0.5, 3} dB (type I) and Rs ∈ {20, 40, 80} dB (type II).
+
+  For each design:
+  * Magnitude vs the ideal `1/(1 + e² T_N(u)²)` or `1/(1 + e²/T_N(1/u)²)`, in long double,
+    on 4096 + 4 frequencies (edges, f0, passband reference). The bound is math.md §13.
+    Largest fraction used:
+
+    | | LP | HP | BP | BS |
+    |---|---|---|---|---|
+    | Chebyshev I | 32% | 31% | 20% | 16% |
+    | Chebyshev II | 30% | 28% | 22% | 10% |
+
+  * The ideal is exactly −r dB at f1 and f2 (10⁻¹² relative).
+  * Ripple and attenuation by region, within the bound:
+    * type I: passband in [−Rp, 0] dB, beyond the edges ≤ −Rp;
+    * type II: stopband ≤ −Rs, the rest in [−Rs, 0] dB.
+  * Gain at the passband reference (DC, Nyquist or f0): type I 0 dB for odd N and −Rp for
+    even N; type II 0 dB. The phase there is 0 mod 2π.
+  * Stability (max|p| < 1) and pole residuals.
+  * Zeros: the expected counts exactly at +1 and −1, bit for bit. The rest lie on the
+    unit circle within 4ε, at the angles expected from the long-double design within
+    ε(16/sin ω + 8). Up to **39%** used.
+* Invalid arguments, both families: r ∈ {0, −0, −1, NaN, ±∞} → `DSPW_E_RIPPLE`; type −1
+  and 4 → `DSPW_E_TYPE`; NULL, fs, fc = fs/2, f1 > f2, f2 = fs/2, N ∈ {0, 33}, band N = 17
+  → the documented codes; LP ignores f2 = NaN.
+* Time domain: Σh = s[∞] = the realised H(1) for both families × 4 types × N ∈ {3, 4}.
+  This includes H(1) = 10^{−Rp/20} for type I LP and BS of even order.
+* Evaluator vs long double: 32 Chebyshev designs (high-Q poles, zeros on the circle),
+  65 probes each, within the 0.2.0 bound.
+* Extremes: edges one ulp from fs/2, at 10⁻¹²·fs, band one ulp wide; r from 10⁻¹² to
+  300 dB; N = 1 and 16. 224 designs: 94 OK with finite coefficients and max|p| < 1, and
+  130 `DSPW_E_UNSTABLE`. No NaN.
+
+**Issue found by the tests.** A type I band-pass with Rp = 10⁻¹² dB (f1 = 0.1,
+f2 ≈ fs/2) returned `DSPW_OK`. The stored section passed the stability triangle, but its
+real pole, 10⁻²² from −1, was computed as exactly −1. Both families now also require the
+computed max|p| < 1 (math.md §13). No Butterworth result changed.
+
+**Test changes diagnosed against the long-double ideal.**
+
+1. The ideal's `T_N` was first evaluated as `cos(N acos x)`. For odd type II near Nyquist
+   (x ≈ 10⁻⁶) it carried 10⁻¹³ relative error, and 15 LP/HP/BP cases exceeded the bound by
+   1.01–1.19×. It is now evaluated in product form (math.md §13). The engine was correct.
+
+**scipy (`dsp_reference_scipy`).** 152 designs: the 72 Butterworth ones of 0.2.0 plus 80
+Chebyshev ones, all of which pass:
+* LP/HP: N ∈ {1, 2, 3, 4, 7, 8} at 1 kHz/48 kHz, 23.9 and 23.999 kHz, 10 Hz, N = 32 at
+  fc/fs = 0.2, N = 16 at 10⁻³;
+* bands: 1–2 kHz for N ∈ {1, 2, 3, 6}, 10–12 Hz, 100 Hz–20 kHz, 23–23.999 kHz,
+  0.01–0.0101 and 0.2–0.3 (N = 16);
+* each with Rp ∈ {0.1, 1, 3} (cheby1) or Rs ∈ {20, 40, 80} (cheby2), rotated over the
+  cases.
+
+Largest fraction of each bound:
+
+| Check | C1 LP | C1 HP | C1 BP | C1 BS | C2 LP | C2 HP | C2 BP | C2 BS |
+|---|---|---|---|---|---|---|---|---|
+| poles | 4.3·10⁻² | 4.6·10⁻² | 6.9·10⁻² | 4.7·10⁻² | 4.8·10⁻² | 5.3·10⁻² | 3.0·10⁻² | 2.9·10⁻¹ |
+| zeros (unit circle) | exact | exact | exact | ≤ 4.0·10⁻² | ≤ 4.0·10⁻² | ≤ 4.0·10⁻² | ≤ 4.0·10⁻² | ≤ 4.0·10⁻² |
+| H design | 1.7·10⁻¹ | 1.6·10⁻¹ | 8.6·10⁻² | 1.1·10⁻¹ | 1.3·10⁻¹ | 1.3·10⁻¹ | 2.0·10⁻¹ | 2.5·10⁻¹ |
+| H arith | 3.5·10⁻¹ | 1.6·10⁻¹ | 3.3·10⁻¹ | 1.1·10⁻¹ | 1.7·10⁻¹ | 1.1·10⁻¹ | 2.9·10⁻¹ | 1.4·10⁻¹ |
+| dB | 8.1·10⁻² | 4.8·10⁻² | 8.4·10⁻² | 1.1·10⁻¹ | 1.7·10⁻¹ | 1.3·10⁻¹ | 2.0·10⁻¹ | 2.5·10⁻¹ |
+| phase | 3.5·10⁻² | 6.2·10⁻² | 2.5·10⁻² | 4.0·10⁻² | 3.1·10⁻² | 6.2·10⁻² | 2.5·10⁻² | 1.7·10⁻¹ |
+| h roundoff | 2.4·10⁻² | 1.6·10⁻³ | 4.4·10⁻³ | 8.5·10⁻⁴ | 2.8·10⁻³ | 3.7·10⁻² | 1.1·10⁻³ | 2.6·10⁻⁴ |
+| h design | 1.3·10⁻² | 1.2·10⁻² | 6.1·10⁻³ | 3.5·10⁻² | 1.8·10⁻² | 1.1·10⁻² | 9.0·10⁻³ | 1.4·10⁻¹ |
+
+h and step arith (ours vs `sosfilt` on our coefficients) are bit-identical in every case.
+The zeros row is the maximum over all cases with zeros off ±1; for the others the counts
+at ±1 are compared exactly.
+
+Four changes to the reference test. Each was diagnosed before it was accepted:
+
+1. **Time domain.** C1 LP fs = 1, f = 0.2, N = 32 (Rp = 0.1) exceeded "h design" by 13×.
+   Our coefficients filtered in long double differ from scipy's by 8·10⁻¹⁵. The engine's
+   double-precision filtering differs from its own long-double result by 3.2·10⁻¹¹, and
+   scipy's `sosfilt` is bit-identical to ours. So the excess was filtering roundoff in the
+   high-Q sections, not design error. The old model `16ε K (Σ|h|)²` was 17× too small for it.
+   Roundoff is now checked on its own ("h roundoff": ours vs our coefficients in long
+   double, with a per-section injection bound). The design check compares both designs
+   filtered in long double.
+2. **Phase intervals.** Type II has zeros on the unit circle in the stopband, so
+   |H| > 10⁻⁵ splits into one interval per stopband lobe. Each interval now gets its own
+   2π offset, including those of LP after the first. The dense reference grid is refined
+   next to scipy's zeros: without that, the unwrap assertion tripped at C2 LP
+   f = 23.9 kHz.
+3. **scipy's transform error per root.** The 0.2.0 term `2Nε max(1, (B/2w0)²)` assumed
+   Butterworth poles (|s| = 1). It is now summed per prototype root as `2ε max(1, a²/w0²)`
+   (math.md §13) and also enters the pole bound. Before the change C2 BS 23–23.999 kHz,
+   N = 3, Rs = 40 failed poles (3.5×), H (2.1×) and dB (2.1×).
+4. **Phase bound.** It is now the full design bound of H, because |ΔH/H| bounds the
+   phase error too. The section-only bound left out scipy's cutoff and transform errors:
+   the same case used 1.2× of it.
+
+**Mutations (0.3.0).** Perturbations × (1 + 2·10⁻¹⁴) of the Chebyshev design quantities,
+one at a time, each rebuilt and run through both suites:
+
+| Mutation | `dsp_unit` | `dsp_reference_scipy` |
+|---|---|---|
+| zero-pair numerator b1 | 4392 | 131 |
+| type I even-N factor 1/√(1+e²) | 54 | 2 |
+| sinh μ | 135 | 20 |
+| cosh μ | 565 | 30 |
+| type II zero frequency Ωz = 1/cos θ | 1336 | 27 |
+| BP section gain √share | 212 | 6 |
+| HP section gain 1/d | 386 | 16 |
+| band a2 | 202 | 0 |
+| sign of Im of the band-root argument | 0 | 0 |
+| e² | 0 | 0 |
+
+The sign mutation is equivalent: it yields the conjugate roots, hence the same real
+sections (ref_dump output bit-identical on 12 BP/BS designs). The e² mutation is inside the bounds by design: a relative change of 2·10⁻¹⁴ in
+e² moves ln|H| by at most 10⁻¹⁴, below the rounding-level bound.
+
+**GUI.** A family selector (Butterworth, Chebyshev I, Chebyshev II) sits next to the
+unchanged type selector, with an Rp or Rs field shown by family. The edge labels name the
+family's level: "Cutoff (−3.01 dB)", "Passband edge (−Rp)", "Stopband edge (−Rs)", and
+"Lower/Upper edge (…)" for bands. So do the dashed reference line on the magnitude plot
+and the summary (`family`, `Rp`/`Rs`, `edges |H| = …`). The step-response reference is
+the realised H(1). `gui_smoke` drives 28 designs, adding 11:
+* edge probes that must read exactly −1.000000000 dB (C1 LP N = 5) and −40 dB (C2 LP);
+* DC at −Rp for even N;
+* C1 BP and C2 BS at their edges, C2 HP Rs = 80;
+* C1 HP near Nyquist, a 1 Hz C2 band-pass (N = 16);
+* the return to Butterworth.
+
+Screenshots `gui_cheby1.png`, `gui_cheby2.png`, `gui_cheby1_bandpass.png` and
+`gui_cheby2_bandstop.png` were inspected. **Not done:** interactive use of the new
+selectors by a person.
 
 ## Version 0.2.0: high-pass, band-pass, band-stop
 

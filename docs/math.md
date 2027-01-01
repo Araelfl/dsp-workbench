@@ -12,6 +12,8 @@ Notation: `fs` sampling frequency [Hz], `fc` cutoff [Hz], `N` order,
 * Butterworth **low-pass** and **high-pass** (§10), `1 ≤ N ≤ 32`, `0 < fc < fs/2` (open interval).
 * Butterworth **band-pass** (§11) and **band-stop** (§12) from a prototype of order
   `1 ≤ N ≤ 16`: final order `2N`, `0 < f1 < f2 < fs/2`.
+* Chebyshev **type I** and **type II** (§13), all four types, same orders and edges, with
+  passband ripple `Rp > 0` dB (type I) or stopband attenuation `Rs > 0` dB (type II).
 * All arithmetic is IEEE-754 binary64 (`double`), round-to-nearest.
 * The realised filter is the cascade of second-order sections whose
   coefficients are stored in `dspw_filter`. Analysis functions (§5–§7) work
@@ -385,9 +387,138 @@ it. scipy's double-precision `sosfilt` on its own sections also adds up to `3·1
 the impulse response there, so the design comparison in the time domain filters scipy's
 sections in long double.
 
+## 13. Chebyshev type I and II
+
+**Specification.** With `e² = 10^{r/10} − 1` (computed as `expm1(r ln10/10)`, exact for
+small r), `T_N` the Chebyshev polynomial (`cos(N acos x)` for `|x| ≤ 1`, `cosh(N acosh x)`
+beyond) and u the prototype frequency of the type (`Ω/w` LP, `w/Ω` HP, x BP (§11), `1/x`
+BS (§12), `Ω = tan(π f/fs)`):
+
+    type I  (r = Rp):  |H|² = 1 / (1 + e² T_N(u)²)
+    type II (r = Rs):  |H|² = 1 / (1 + e² / T_N(1/u)²)
+
+**Characteristic frequencies.** They are not −3 dB points. `|H(f1)| = |H(f2)| = −r dB`
+exactly in both families:
+
+* type I: f1, f2 are the **passband edges**. In the passband (`|u| ≤ 1`) `|H|` ripples
+  between `−Rp` and 0 dB (N extrema of each). Beyond the edges it falls monotonically
+  below `−Rp`.
+* type II: f1, f2 are the **stopband edges**. In the stopband (`|u| ≥ 1`) `|H|` ripples
+  between `−∞` (the zeros) and `−Rs`. On the passband side it rises monotonically from
+  `−Rs` to 0 dB at the passband reference.
+
+This is scipy's convention for `cheby1(N, rp, Wn)` and `cheby2(N, rs, Wn)`. The GUI labels
+the edge fields and draws the reference line at −3.01 dB, −Rp or −Rs accordingly.
+
+**Prototype** (edge at 1 rad/s), `θ_k = π(2k+1)/(2N)`, `k = 0…N−1`:
+
+* type I: `μ = asinh(1/e)/N`, poles `−sinh μ sin θ_k + j cosh μ cos θ_k`; odd N has the
+  real pole `−sinh μ`. No finite zeros.
+* type II: `μ = asinh(e)/N`. The poles are the reciprocals of those of the type I form
+  with this μ; odd N has the real pole `−1/sinh μ`. The zeros are `±j/cos θ_k` for the
+  N − (N mod 2) indices with `cos θ_k ≠ 0`; odd N has one zero at infinity.
+
+Each conjugate pair or real pole becomes one section (two for BP and BS, §11). The
+sections are ordered from the real pole upward in Q.
+
+**Frequency transforms and bilinear map.** The same as §10–§12 in `q = s/(2fs)`, with
+prewarped `w_i = tan(π f_i/fs)` (the complement form above fs/4), `B = w2 − w1`,
+`P0 = w1 w2`. Pole pairs go through the cancellation-free denominator of §3. Band roots
+use the product of the roots, as in §11. A finite zero pair `q = ±j y` maps to
+
+    (1 + y²)(1 − 2c z⁻¹ + z⁻²),   c = (1 − y)(1 + y)/(1 + y²),
+
+so `b0 = b2` exactly and the zeros lie on the unit circle (§12). The transformed zeros are:
+
+| | type I | type II (per prototype zero `±jΩz`) |
+|---|---|---|
+| LP | N at z = −1 | `y = w1 Ωz` |
+| HP | N at z = +1 | `y = w1 / Ωz` |
+| BP | N at +1, N at −1 | roots of `y² − B Ωz y − P0` (both signs) |
+| BS | N at `e^{±jω0}` | roots of `y² − (B/Ωz) y − P0` |
+
+For odd N the infinite zero of type II goes where type I sends its zeros: −1 (LP), +1
+(HP), +1 and −1 (BP), `e^{±jω0}` (BS). The band roots are taken as
+`Y = (b + √(b² + 4P0))/2` and `y = P0/Y`, with no cancellation.
+
+**Gain normalisation.** Each section gets the gain that gives the analog section unit
+gain at the family's reference. The gain comes from the analog factors (`share =
+|p|²/Ωz²` with zeros, `|p|²` without, `σ` for a real pole), not from the rounded
+coefficients:
+
+| | section gain |
+|---|---|
+| LP | `share / d` times the numerator's own factor |
+| HP | numerator monic in the transformed zeros, `1/d` |
+| BP | `√share · B/d` for the `(1, 0, −1)` numerator, `√share/d` with a zero pair |
+| BS | numerator monic, `1/d` |
+
+Here d is the section's `|1 − q|²` (§3). The passband reference is DC (LP, BS), Nyquist
+(HP) or f0 (BP). There the cascade has:
+
+* type I, odd N: 0 dB. Type I, even N: `−Rp` (the ripple starts at a minimum). The first
+  section is scaled by `1/√(1 + e²)`, so the **peak** passband gain is 0 dB, as in scipy.
+* type II: 0 dB (the peak of the monotone passband).
+
+The phase at the reference is 0 modulo 2π (the analog gain there is real and positive).
+
+**Stability.** `dspw_cheby1`/`dspw_cheby2` return `DSPW_E_UNSTABLE` unless the stored
+coefficients satisfy the triangle of §7 **and** the computed `max|p| < 1`. The second
+condition was added for this family: a type I band-pass with `Rp = 10⁻¹² dB` passed the
+triangle while `dspw_poles` returned a pole at exactly −1. Butterworth applies the same
+rule; none of its tested designs changed.
+
+**Validation of arguments.** The checks run in this order: NULL, type (`DSPW_E_TYPE`),
+fs, edges, order, then r. `r` must be finite and > 0 (`DSPW_E_RIPPLE`). r is also rejected
+when `e²`, `sinh μ` or `cosh μ` are not representable. In practice that never happens for
+r ≤ 300 dB.
+
+**Limitations.**
+
+* Chebyshev poles sit closer to the unit circle than Butterworth ones of the same order
+  and edges (high Q near the edge). The coefficient term of B(f) (§9) and the pole
+  sensitivity `ε/(2|Im p|)` grow accordingly, and the stability limits near DC and
+  Nyquist depend on N and r. Measured for LP (fs = 1, bisection; not monotone at the
+  rounding level):
+
+  | family | N | min `fc/fs` | min `1/2 − fc/fs` |
+  |---|---|---|---|
+  | I, Rp = 1 | 2 | 9.0·10⁻¹¹ | 2.1·10⁻¹⁰ |
+  | I, Rp = 1 | 8 | 2.6·10⁻⁹ | 3.2·10⁻¹² |
+  | I, Rp = 1 | 32 | 1.9·10⁻⁸ | 2.6·10⁻⁹ |
+  | II, Rs = 40 | 2 | 2.6·10⁻¹³ | 1.8·10⁻¹⁰ |
+  | II, Rs = 40 | 8 | 2.5·10⁻⁹ | 2.2·10⁻⁹ |
+  | II, Rs = 40 | 32 | 2.4·10⁻⁹ | 1.2·10⁻⁸ |
+
+* Very small Rp (≲ 10⁻⁹ dB) or very large r (≳ 150 dB) push the poles further toward
+  the circle. Such designs return `DSPW_E_UNSTABLE` more often, never NaN or an
+  unstable `DSPW_OK` (unit test "extremes").
+* As for every family, the zeros on the unit circle are exact only to ≈ 16ε/sin ω in
+  angle. The stopband nulls of type II are therefore deep, not exact (§12).
+
+**Test tolerances.** The unit bound is that of §9 and §12: coefficient terms, plus
+`2γ(|b0|+|b1|+|b2|)/|N_k|` for each zero-pair numerator. On top of them comes the rounding
+of the design parameters times the ideal's sensitivity to them. The sensitivity is taken
+by finite difference of the long-double ideal, then ×2:
+
+* `w1`, `w2`: 4ε each;
+* `e²`: `ε(8 + 2a eᵃ/expm1(a))`, `a = r ln10/10`. This covers the rounding of the argument
+  of expm1, which is large relative to e² for large r, and of asinh, sinh and cosh.
+
+The ideal's `T_N` is evaluated in the product form `2^{N−1} Π (x − x_k)` inside [−1, 1].
+`cos(N acos x)` loses relative accuracy next to the roots: for odd type II near Nyquist
+it gave 1.2× the bound at −121 dB.
+
+scipy's `lp2bp_zpk`/`lp2bs_zpk` cancellation (§12) depends on each root separately. For a
+prototype root s the loss is `ε max(1, a²/w0²)`, with `a = B|s|/2` (BP) or `B/(2|s|)` (BS).
+The reference test adds this per root. For Chebyshev II band-stop near Nyquist
+(23–23.999 kHz, N = 3, Rs = 40), the small |s| of the high-Q poles put scipy's poles
+3.5× outside a bound that used the Butterworth estimate `(B/2w0)²`.
+
 ## References
 
 * A. V. Oppenheim, R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., §7.1–7.2 (bilinear transform, Butterworth design).
 * E. I. Jury, *Theory and Application of the z-Transform Method*, 1964 (stability triangle).
 * D. Goldberg, "What every computer scientist should know about floating-point arithmetic", *ACM Computing Surveys* 23(1), 1991 (Sterbenz lemma, cancellation).
-* scipy.signal (`butter`, `sosfreqz`, `sosfilt`): independent reference used by `tests/reference_scipy.py`.
+* R. W. Daniels, *Approximation Methods for Electronic Filter Design*, 1974 (Chebyshev prototypes).
+* scipy.signal (`butter`, `cheby1`, `cheby2`, `cheb1ap`, `cheb2ap`, `sosfreqz`, `sosfilt`): independent reference used by `tests/reference_scipy.py`.
