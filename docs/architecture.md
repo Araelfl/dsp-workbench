@@ -21,8 +21,10 @@ gui_smoke           ──► dspw_ui
 
 * Public API: one header, `dsp/include/dspw/dspw.h`.
 * `butterworth.c`: design of LP, HP, BP and BS (math.md §2–4, §10–12) and status strings.
+* `chebyshev.c`: Chebyshev type I and II, all four types (math.md §13).
 * `analysis.c`: frequency response, poles/zeros, stability (math.md §5–7).
-* `internal.h`: the half-angle section evaluator shared by both (not public).
+* `internal.h`: helpers shared by the design and analysis files (half-angle section
+  evaluator, complement-form tan, complex square root, design stability check; not public).
 * `filter.c`: sample processing, impulse and step responses (math.md §8).
 
 Design rules:
@@ -39,7 +41,7 @@ Design rules:
 * **Analysis describes what runs.** Poles, zeros, stability and the frequency
   response come from the stored coefficients, not from the ideal design.
 
-To reuse the engine elsewhere, copy `dsp/` (3 `.c` files, the public header and `internal.h`) or
+To reuse the engine elsewhere, copy `dsp/` (4 `.c` files, the public header and `internal.h`) or
 `add_subdirectory(dsp)` and link `dspw`.
 
 ## Visualisation (`plot/`, target `dspw_plot`)
@@ -55,8 +57,8 @@ pens on dense, self-overlapping traces (ringing at fs/2) took seconds to render.
 
 ## Application (`app/`, targets `dspw_ui`, `dsp-workbench`)
 
-`MainWindow` owns the parameter widgets (filter type, fs, one or two edges, prototype
-order; the f2 row is hidden for LP/HP), calls the engine on every change
+`MainWindow` owns the parameter widgets (filter family, filter type, fs, one or two edges,
+prototype order, Rp or Rs; the f2 row is hidden for LP/HP, the Rp/Rs rows by family), calls the engine on every change
 (`valueChanged`, with keyboard tracking off so partially typed numbers are not
 applied), and fills the plots. The whole design and analysis takes well under 1 ms,
 so there is no threading or caching. `dspw_ui` is a static library so that

@@ -2,6 +2,7 @@
 # The engine: pure C17, depends only on libm. Never link Qt here.
 add_library(dspw STATIC
   src/butterworth.c
+  src/chebyshev.c
   src/analysis.c
   src/filter.c
 )

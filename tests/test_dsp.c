@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Unit tests of the engine against closed-form properties of the Butterworth
- * filters (no external reference needed). Exit code = number of failures.
+ * Unit tests of the engine against closed-form properties of the Butterworth and
+ * Chebyshev filters (no external reference needed). Exit code = number of failures.
  */
 #include "dspw/dspw.h"
 
@@ -25,11 +25,14 @@ static int failures = 0;
 
 typedef long double ld;
 
-/* One design request; f2 is used by band filters only, n is the prototype order. */
+/* One design request; f2 is used by band filters only, n is the prototype order; r is Rp
+ * (Chebyshev I) or Rs (Chebyshev II). family and r default to Butterworth. */
 typedef struct {
     dspw_type type;
     double fs, f1, f2;
     int n;
+    dspw_family family;
+    double r;
 } spec;
 
 static const char *type_name[] = { "LP", "HP", "BP", "BS" };
@@ -37,6 +40,10 @@ static const char *type_name[] = { "LP", "HP", "BP", "BS" };
 
 static dspw_status design(dspw_filter *f, const spec *s)
 {
+    if (s->family == DSPW_CHEBY1)
+        return dspw_cheby1(f, s->type, s->fs, s->f1, s->f2, s->n, s->r);
+    if (s->family == DSPW_CHEBY2)
+        return dspw_cheby2(f, s->type, s->fs, s->f1, s->f2, s->n, s->r);
     switch (s->type) {
     case DSPW_LOWPASS: return dspw_butter_lowpass(f, s->fs, s->f1, s->n);
     case DSPW_HIGHPASS: return dspw_butter_highpass(f, s->fs, s->f1, s->n);
@@ -196,6 +203,25 @@ static int direction(const spec *s, double fa, double fb)
     return s->type == DSPW_LOWPASS ? -1 : +1;
 }
 
+/* Each pole is a root of its section's denominator: a backward-stable root has
+ * residual |p^2 + a1 p + a2| <= c eps (|p|^2 + |a1||p| + |a2|). Poles come out in
+ * section order, two per biquad (one for the first-order section). */
+static void check_pole_residuals(const dspw_filter *f, const dspw_complex *p, const spec *s)
+{
+    for (int k = 0, i = 0; k < f->n_sections; ++k) {
+        const dspw_biquad *q = &f->sos[k];
+        for (int m = 0; m < (q->a2 == 0.0 ? 1 : 2); ++m, ++i) {
+            const double re = p[i].re, im = p[i].im, r2 = re * re + im * im;
+            const double res = q->a2 == 0.0 ? fabs(re + q->a1)
+                                            : hypot(re * re - im * im + q->a1 * re + q->a2,
+                                                    2.0 * re * im + q->a1 * im);
+            const double scale = r2 + fabs(q->a1) * sqrt(r2) + fabs(q->a2);
+            CHECK(res <= 8.0 * DBL_EPSILON * scale, "%s fam %d fs=%g f1=%g N=%d: pole %d residual %.2e",
+                  type_name[s->type], (int)s->family, s->fs, s->f1, s->n, i, res);
+        }
+    }
+}
+
 /* Closed-form properties for one design point. */
 static void check_design(const spec *s)
 {
@@ -295,21 +321,7 @@ static void check_design(const spec *s)
                   fabs(fabs(atan2(z[i].im, z[i].re)) - om0) <=
                       DBL_EPSILON * (16.0 / sin(om0) + 4.0 * om0 + 4.0),
               "%s N=%d: zero %d = %.17g%+.17gj, om0 %.17g", T, s->n, i, z[i].re, z[i].im, om0);
-    /* Each pole is a root of its section's denominator: a backward-stable root has
-     * residual |p^2 + a1 p + a2| <= c eps (|p|^2 + |a1||p| + |a2|). Poles come out in
-     * section order, two per biquad (one for the first-order section). */
-    for (int k = 0, i = 0; k < f.n_sections; ++k) {
-        const dspw_biquad *q = &f.sos[k];
-        for (int m = 0; m < (q->a2 == 0.0 ? 1 : 2); ++m, ++i) {
-            const double re = p[i].re, im = p[i].im, r2 = re * re + im * im;
-            const double res = q->a2 == 0.0 ? fabs(re + q->a1)
-                                            : hypot(re * re - im * im + q->a1 * re + q->a2,
-                                                    2.0 * re * im + q->a1 * im);
-            const double scale = r2 + fabs(q->a1) * sqrt(r2) + fabs(q->a2);
-            CHECK(res <= 8.0 * DBL_EPSILON * scale, "%s fs=%g f1=%g N=%d: pole %d residual %.2e",
-                  T, s->fs, s->f1, s->n, i, res);
-        }
-    }
+    check_pole_residuals(&f, p, s);
 }
 
 static void test_design_grid(void)
@@ -677,6 +689,357 @@ static void test_extremes(void)
     CHECK(!dspw_is_stable(&g), "NaN coefficient");
 }
 
+/* ---------------------------------------------------------------------------------------
+ * Chebyshev type I and II (docs/math.md, section 13).
+ *
+ * Ideal response, with u the prototype frequency of ideal_u (LP Omega/w, HP w/Omega, BP x,
+ * BS 1/x) and e2 = 10^(r/10) - 1:
+ *   type I:   |H|^2 = 1 / (1 + e2 T_N(u)^2)          (f1, f2: |H| = -Rp dB, passband edges)
+ *   type II:  |H|^2 = 1 / (1 + e2 / T_N(1/u)^2)      (f1, f2: |H| = -Rs dB, stopband edges)
+ * in long double from the same doubles the engine sees (f/fs, f1/fs, f2/fs, r).
+ * ------------------------------------------------------------------------------------- */
+static const char *family_name[] = { "BW", "C1", "C2" };
+static double usage_cheb[3][4], usage_zero = 0.0;
+
+/* |T_N(x)|. Inside [-1, 1] as 2^(N-1) prod (x - x_k) over the roots x_k = cos((2k+1) pi / 2N),
+ * the middle one exactly 0 for odd N: relative accuracy near the roots, where cos(N acos x)
+ * would lose it (x ~ 1e-6 near Nyquist for odd type II gave 1e-13 relative error). */
+static ld cheb_t(int n, ld x)
+{
+    x = fabsl(x);
+    if (x > 1.0L)
+        return coshl(n * acoshl(x));
+    ld t = 1.0L;
+    for (int k = 0; k < n; ++k)
+        t *= 2.0L * (x - (2 * k + 1 == n ? 0.0L : cosl(PIL * (2 * k + 1) / (2.0L * n))));
+    return fabsl(t) / 2.0L;
+}
+
+/* ln|H_ideal| with w1, w2 and e2 scaled by sc[0..2] (for the sensitivity term). */
+static ld cheb_ln_ideal(const spec *s, double fr, const ld sc[3])
+{
+    const ld om = tan_pi(fr / s->fs), w1 = tan_pi(s->f1 / s->fs) * sc[0];
+    const ld w2 = s->f2 > 0.0 ? tan_pi(s->f2 / s->fs) * sc[1] : 0.0L, p0 = w1 * w2;
+    const ld e2 = expm1l((ld)s->r * logl(10.0L) / 10.0L) * sc[2];
+    ld u = 0;
+    switch (s->type) {
+    case DSPW_LOWPASS: u = om / w1; break;
+    case DSPW_HIGHPASS: u = w1 / om; break;
+    case DSPW_BANDPASS: u = (om * om - p0) / ((w2 - w1) * om); break;
+    case DSPW_BANDSTOP: u = (w2 - w1) * om / (om * om - p0); break;
+    }
+    if (s->family == DSPW_CHEBY1) {
+        const ld t = cheb_t(s->n, u);
+        return -0.5L * log1pl(e2 * t * t);
+    }
+    const ld t = cheb_t(s->n, 1.0L / u);
+    return -0.5L * log1pl(e2 / (t * t));
+}
+
+static double cheb_ideal_db(const spec *s, double fr)
+{
+    static const ld one[3] = { 1, 1, 1 };
+    return (double)(cheb_ln_ideal(s, fr, one) * 20.0L / logl(10.0L));
+}
+
+/* Numerator with b0 == b2 and zeros on the unit circle away from +-1. */
+static int circle_numerator(const dspw_biquad *b)
+{
+    return b->b0 == b->b2 && b->b1 != 2.0 * b->b0 && b->b1 != -2.0 * b->b0 && b->a2 != 0.0;
+}
+
+/* First-order bound (dB) of |realised - ideal|: the coefficient terms of realised_bound_db
+ * (GAMMA per stored coefficient, section 9), the numerator term for zero pairs on the unit
+ * circle (section 12), and the rounding of the design parameters w1, w2 (4 eps each) and
+ * e2 (expm1 of a rounded argument: eps (8 + 2 a e^a / expm1(a)), which also stands for the
+ * roundings of asinh, / N, sinh, cosh) times the ideal's sensitivity to them, taken by a
+ * finite difference in long double. */
+static double cheb_bound_db(const dspw_filter *f, const spec *s, double fr)
+{
+    const double om = 2.0 * PI * fr / f->fs;
+    double rel = 8.0 * f->order * DBL_EPSILON;
+    for (int k = 0; k < f->n_sections; ++k) {
+        const dspw_biquad *b = &f->sos[k];
+        rel += GAMMA + GAMMA * (fabs(b->a1) + fabs(b->a2)) / fmax(den_abs(b, om), DBL_EPSILON);
+        if (circle_numerator(b)) {
+            const double nr = b->b0 + b->b1 * cos(om) + b->b2 * cos(2.0 * om);
+            const double ni = b->b1 * sin(om) + b->b2 * sin(2.0 * om);
+            rel += 2.0 * GAMMA * (fabs(b->b0) + fabs(b->b1) + fabs(b->b2)) / fmax(hypot(nr, ni), DBL_MIN);
+        }
+    }
+    const double a = s->r * log(10.0) / 10.0;
+    const double delta[3] = { 4.0 * DBL_EPSILON, 4.0 * DBL_EPSILON,
+                              DBL_EPSILON * (8.0 + 2.0 * a * exp(a) / expm1(a)) };
+    static const ld one[3] = { 1, 1, 1 };
+    const ld h = 1e-7L, l0 = cheb_ln_ideal(s, fr, one);
+    for (int i = 0; i < (s->f2 > 0.0 ? 3 : 2); ++i) {
+        const int pi = s->f2 > 0.0 ? i : (i == 0 ? 0 : 2);
+        ld sc[3] = { 1, 1, 1 };
+        sc[pi] += h;
+        const double sens = (double)(fabsl(cheb_ln_ideal(s, fr, sc) - l0) / h);
+        if (isfinite(sens))
+            rel += 2.0 * sens * delta[pi]; /* 2: margin on the finite difference */
+    }
+    return DB_PER_REL * rel + 1e-13;
+}
+
+/* Product of the sections at z = 1 (the value the step response settles to). */
+static double dc_gain(const dspw_filter *f)
+{
+    double g = 1.0;
+    for (int k = 0; k < f->n_sections; ++k) {
+        const dspw_biquad *b = &f->sos[k];
+        g *= (b->b0 + b->b1 + b->b2) / (1.0 + b->a1 + b->a2);
+    }
+    return g;
+}
+
+static int cmp_double(const void *a, const void *b);
+
+/* Expected angles in (0, pi) of the zeros on the unit circle away from +-1, in long double
+ * (upper half-plane, one per conjugate pair), and the counts at exactly +1 and -1. */
+static int cheb_zero_angles(const spec *s, double *ang, int *at_p1, int *at_m1)
+{
+    const int n = s->n, band = s->type >= DSPW_BANDPASS;
+    const ld w1 = tan_pi(s->f1 / s->fs), w2 = band ? tan_pi(s->f2 / s->fs) : 0.0L;
+    const ld bw = w2 - w1, p0 = w1 * w2;
+    int m = 0;
+    *at_p1 = *at_m1 = 0;
+    /* Zeros at infinity of the prototype: all N for type I, one for odd N in type II. */
+    const int n_inf = s->family == DSPW_CHEBY1 ? n : n % 2;
+    switch (s->type) {
+    case DSPW_LOWPASS: *at_m1 = n_inf; break;
+    case DSPW_HIGHPASS: *at_p1 = n_inf; break;
+    case DSPW_BANDPASS: *at_p1 = *at_m1 = n_inf; break;
+    case DSPW_BANDSTOP:
+        for (int i = 0; i < n_inf; ++i)
+            ang[m++] = (double)(2.0L * atanl(sqrtl(p0)));
+        break;
+    }
+    if (s->family == DSPW_CHEBY2)
+        for (int k = 0; k < n / 2; ++k) {
+            const ld oz = 1.0L / cosl(PIL * (2 * k + 1) / (2.0L * n));
+            switch (s->type) {
+            case DSPW_LOWPASS: ang[m++] = (double)(2.0L * atanl(w1 * oz)); break;
+            case DSPW_HIGHPASS: ang[m++] = (double)(2.0L * atanl(w1 / oz)); break;
+            default: {
+                const ld b = s->type == DSPW_BANDPASS ? bw * oz : bw / oz;
+                const ld y = 0.5L * (b + sqrtl(b * b + 4.0L * p0));
+                ang[m++] = (double)(2.0L * atanl(y));
+                ang[m++] = (double)(2.0L * atanl(p0 / y));
+            }
+            }
+        }
+    qsort(ang, (size_t)m, sizeof *ang, cmp_double);
+    return m;
+}
+
+static void check_cheby(const spec *s)
+{
+    dspw_filter f;
+    const dspw_status st = design(&f, s);
+    const char *T = type_name[s->type], *F = family_name[s->family];
+    const int band = s->type >= DSPW_BANDPASS;
+    CHECK(st == DSPW_OK, "%s %s fs=%g f1=%g f2=%g N=%d r=%g: %s", F, T, s->fs, s->f1, s->f2, s->n,
+          s->r, dspw_status_string(st));
+    if (st != DSPW_OK)
+        return;
+    CHECK(f.type == s->type && f.family == s->family && f.proto_order == s->n &&
+              f.order == (band ? 2 : 1) * s->n && f.n_sections == (f.order + 1) / 2 &&
+              f.fc == s->f1 && f.fc2 == (band ? s->f2 : 0.0) && f.ripple_db == s->r,
+          "%s %s fields", F, T);
+
+    /* The characteristic frequencies are where the ideal is exactly -r dB. */
+    CHECK(fabs(cheb_ideal_db(s, s->f1) + s->r) < 1e-12 * fmax(1.0, s->r), "%s ideal at f1", F);
+    CHECK(!band || fabs(cheb_ideal_db(s, s->f2) + s->r) < 1e-12 * fmax(1.0, s->r), "%s ideal at f2", F);
+
+    /* Grid: linear, the edges, the band centre and the passband reference (DC, Nyquist, f0). */
+    enum { EXTRA = 4 };
+    static double fr[NGRID + EXTRA], mag[NGRID + EXTRA], ph[NGRID + EXTRA];
+    for (int i = 0; i < NGRID; ++i)
+        fr[i] = 0.5 * s->fs * i / NGRID;
+    const double f0 = band ? band_centre(s) : 0.0;
+    const double fref = s->type == DSPW_HIGHPASS ? 0.5 * s->fs : s->type == DSPW_BANDPASS ? f0 : 0.0;
+    fr[NGRID] = s->f1;
+    fr[NGRID + 1] = band ? s->f2 : s->f1;
+    fr[NGRID + 2] = band ? f0 : s->f1;
+    fr[NGRID + 3] = fref;
+    dspw_freqz(&f, fr, NGRID + EXTRA, mag, ph);
+    int bad = -1, bad_level = -1;
+    double worst = 0.0;
+    for (int i = 0; i < NGRID + EXTRA; ++i) {
+        const double ideal = cheb_ideal_db(s, fr[i]), b = cheb_bound_db(&f, s, fr[i]);
+        if (ideal < -300.0 || mag[i] <= DSPW_DB_FLOOR)
+            continue;
+        const double use = fabs(mag[i] - ideal) / b;
+        if (!within(fabs(mag[i] - ideal), b, &usage_cheb[s->family][s->type]) && use > worst)
+            worst = use, bad = i;
+        /* Ripple and attenuation: type I stays in [-Rp, 0] dB where |u| <= 1 (passband) and
+         * below -Rp beyond; type II stays below -Rs where |u| >= 1 (stopband) and in
+         * [-Rs, 0] dB before it. */
+        const ld u = fabsl(ideal_u(s, fr[i]));
+        const int pass = s->family == DSPW_CHEBY1 ? u <= 1.0L : u < 1.0L;
+        const int ok = pass ? mag[i] <= b && mag[i] >= -s->r - b : mag[i] <= -s->r + b;
+        if (!ok && bad_level < 0)
+            bad_level = i;
+    }
+    const int k = bad < 0 ? 0 : bad;
+    CHECK(bad < 0, "%s %s fs=%g f1=%g f2=%g N=%d r=%g: |H(%.9g)| = %.12f dB, ideal %.12f, %.2fx bound",
+          F, T, s->fs, s->f1, s->f2, s->n, s->r, fr[k], mag[k], cheb_ideal_db(s, fr[k]), worst);
+    const int l = bad_level < 0 ? 0 : bad_level;
+    CHECK(bad_level < 0, "%s %s f1=%g N=%d r=%g: ripple/attenuation violated at %.9g: %.12f dB",
+          F, T, s->f1, s->n, s->r, fr[l], mag[l]);
+
+    /* Gain normalisation at the passband reference: type I 0 dB (odd N) or -Rp (even N),
+     * type II 0 dB; the phase there is 0 modulo 2 pi (the prototype's DC gain is real > 0). */
+    const double gref = s->family == DSPW_CHEBY1 && s->n % 2 == 0 ? -s->r : 0.0;
+    const double bref = cheb_bound_db(&f, s, fref);
+    CHECK(fabs(mag[NGRID + 3] - gref) <= bref, "%s %s N=%d r=%g: reference gain %.15f dB, expected %g",
+          F, T, s->n, s->r, mag[NGRID + 3], gref);
+    CHECK(fabs(remainder(ph[NGRID + 3], 2.0 * PI)) <= bref / DB_PER_REL + 1e-15,
+          "%s %s N=%d r=%g: reference phase %.3g rad", F, T, s->n, s->r, ph[NGRID + 3]);
+
+    /* Poles inside the unit circle, backward-stable roots. */
+    dspw_complex p[DSPW_MAX_ORDER], z[DSPW_MAX_ORDER];
+    CHECK(dspw_poles(&f, p) == f.order && dspw_zeros(&f, z) == f.order, "root counts");
+    CHECK(dspw_max_pole_radius(&f) < 1.0, "%s %s radius", F, T);
+    check_pole_residuals(&f, p, s);
+
+    /* Zeros: the exact ones at +-1 bit-exactly, the rest on the unit circle (within 4 eps:
+     * b0 == b2) at the expected angles. c = cos(angle) carries ~8 eps, so the angle
+     * ~8 eps / sin; the edges' rounding moves it by < 4 eps. */
+    double want[DSPW_MAX_ORDER], got[DSPW_MAX_ORDER];
+    int want_p1, want_m1, n_got = 0, at_p1 = 0, at_m1 = 0;
+    const int n_want = cheb_zero_angles(s, want, &want_p1, &want_m1);
+    for (int i = 0; i < f.order; ++i) {
+        if (z[i].im == 0.0 && (z[i].re == 1.0 || z[i].re == -1.0)) {
+            at_p1 += z[i].re == 1.0, at_m1 += z[i].re == -1.0;
+            continue;
+        }
+        CHECK(fabs(hypot(z[i].re, z[i].im) - 1.0) <= 4.0 * DBL_EPSILON, "%s %s N=%d: |zero| - 1 = %.2e",
+              F, T, s->n, hypot(z[i].re, z[i].im) - 1.0);
+        if (z[i].im > 0.0 && n_got < DSPW_MAX_ORDER)
+            got[n_got++] = atan2(z[i].im, z[i].re);
+    }
+    qsort(got, (size_t)n_got, sizeof *got, cmp_double);
+    CHECK(at_p1 == want_p1 && at_m1 == want_m1 && n_got == n_want,
+          "%s %s N=%d: zeros %d at +1, %d at -1, %d pairs (expected %d, %d, %d)", F, T, s->n, at_p1,
+          at_m1, n_got, want_p1, want_m1, n_want);
+    for (int i = 0; n_got == n_want && i < n_got; ++i) {
+        const double tol = DBL_EPSILON * (16.0 / sin(want[i]) + 8.0);
+        CHECK(within(fabs(got[i] - want[i]), tol, &usage_zero), "%s %s f1=%g N=%d: zero angle %.17g, expected %.17g",
+              F, T, s->f1, s->n, got[i], want[i]);
+    }
+}
+
+static void test_cheby_grid(void)
+{
+    const double ratios[] = { 1e-3, 0.01, 0.1, 0.25, 0.4, 0.49, 0.499 };
+    const int orders[] = { 1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 32 };
+    const double bands[][2] = { { 0.1, 0.2 }, { 0.01, 0.0101 }, { 0.25 - 1e-5, 0.25 + 1e-5 },
+                                { 1e-3, 0.4 }, { 0.2, 0.3 }, { 0.45, 0.499 } };
+    const int band_orders[] = { 1, 2, 3, 4, 5, 8, 16 };
+    const double rs[2][3] = { { 0.01, 0.5, 3.0 }, { 20.0, 40.0, 80.0 } };
+    for (int fam = DSPW_CHEBY1; fam <= DSPW_CHEBY2; ++fam)
+        for (int j = 0; j < 3; ++j) {
+            const double r = rs[fam - DSPW_CHEBY1][j];
+            for (int t = DSPW_LOWPASS; t <= DSPW_HIGHPASS; ++t)
+                for (size_t a = 0; a < sizeof orders / sizeof *orders; ++a)
+                    for (size_t i = 0; i < sizeof ratios / sizeof *ratios; ++i)
+                        check_cheby(&(spec){ (dspw_type)t, 48000.0, ratios[i] * 48000.0, 0.0, orders[a],
+                                             (dspw_family)fam, r });
+            for (int t = DSPW_BANDPASS; t <= DSPW_BANDSTOP; ++t)
+                for (size_t a = 0; a < sizeof band_orders / sizeof *band_orders; ++a)
+                    for (size_t i = 0; i < sizeof bands / sizeof *bands; ++i)
+                        check_cheby(&(spec){ (dspw_type)t, 48000.0, bands[i][0] * 48000.0,
+                                             bands[i][1] * 48000.0, band_orders[a], (dspw_family)fam, r });
+        }
+}
+
+static void test_cheby_misc(void)
+{
+    dspw_filter f;
+    /* Invalid arguments. */
+    const double bad_r[] = { 0.0, -0.0, -1.0, NAN, INFINITY, -INFINITY };
+    for (int fam = DSPW_CHEBY1; fam <= DSPW_CHEBY2; ++fam) {
+        dspw_status (*fn)(dspw_filter *, dspw_type, double, double, double, int, double) =
+            fam == DSPW_CHEBY1 ? dspw_cheby1 : dspw_cheby2;
+        const char *F = family_name[fam];
+        CHECK(fn(NULL, DSPW_LOWPASS, 48000, 1000, 0, 4, 1) == DSPW_E_NULL, "%s null", F);
+        CHECK(fn(&f, (dspw_type)4, 48000, 1000, 2000, 4, 1) == DSPW_E_TYPE, "%s type 4", F);
+        CHECK(fn(&f, (dspw_type)-1, 48000, 1000, 2000, 4, 1) == DSPW_E_TYPE, "%s type -1", F);
+        for (size_t i = 0; i < sizeof bad_r / sizeof *bad_r; ++i)
+            CHECK(fn(&f, DSPW_LOWPASS, 48000, 1000, 0, 4, bad_r[i]) == DSPW_E_RIPPLE, "%s r=%g", F, bad_r[i]);
+        CHECK(fn(&f, DSPW_LOWPASS, 0.0, 1000, 0, 4, 1) == DSPW_E_FS, "%s fs", F);
+        CHECK(fn(&f, DSPW_HIGHPASS, 48000, 24000, 0, 4, 1) == DSPW_E_FC, "%s fc = fs/2", F);
+        CHECK(fn(&f, DSPW_LOWPASS, 48000, 1000, NAN, 4, 1) == DSPW_OK, "%s LP ignores f2", F);
+        CHECK(fn(&f, DSPW_BANDPASS, 48000, 2000, 1000, 4, 1) == DSPW_E_FC, "%s f1 > f2", F);
+        CHECK(fn(&f, DSPW_BANDSTOP, 48000, 1000, 24000, 4, 1) == DSPW_E_FC, "%s f2 = fs/2", F);
+        CHECK(fn(&f, DSPW_LOWPASS, 48000, 1000, 0, 33, 1) == DSPW_E_ORDER, "%s N=33", F);
+        CHECK(fn(&f, DSPW_BANDPASS, 48000, 1000, 2000, 17, 1) == DSPW_E_ORDER, "%s band N=17", F);
+        CHECK(fn(&f, DSPW_LOWPASS, 48000, 1000, 0, 0, 1) == DSPW_E_ORDER, "%s N=0", F);
+    }
+    for (int st = DSPW_OK; st <= DSPW_E_TYPE; ++st)
+        CHECK(dspw_status_string((dspw_status)st) != NULL, "status %d", st);
+
+    /* Time domain: sum h = s[inf] = H(1) for both families, odd and even N, all types. */
+    for (int fam = DSPW_CHEBY1; fam <= DSPW_CHEBY2; ++fam)
+        for (int t = DSPW_LOWPASS; t <= DSPW_BANDSTOP; ++t)
+            for (int n = 3; n <= 4; ++n) {
+                const spec sp = { (dspw_type)t, 48000, 2400, 7200, n, (dspw_family)fam, fam == DSPW_CHEBY1 ? 1.0 : 40.0 };
+                design(&f, &sp);
+                check_time_domain(&sp, dc_gain(&f));
+            }
+
+#if LDBL_MANT_DIG > DBL_MANT_DIG
+    /* The evaluator on Chebyshev sections (high-Q poles, zeros on the circle). */
+    for (int fam = DSPW_CHEBY1; fam <= DSPW_CHEBY2; ++fam)
+        for (int t = DSPW_LOWPASS; t <= DSPW_BANDSTOP; ++t)
+            for (int n = 1; n <= 16; n += 5) {
+                const spec sp = { (dspw_type)t, 1.0, 0.1, 0.13, n, (dspw_family)fam, fam == DSPW_CHEBY1 ? 3.0 : 60.0 };
+                if (design(&f, &sp) != DSPW_OK)
+                    continue;
+                for (int k = 1; k < 64; ++k)
+                    eval_vs_long_double(&f, 0.5 * k / 64.0, family_name[fam], 0.1, n);
+                eval_vs_long_double(&f, 0.1, family_name[fam], 0.1, n);
+                eval_vs_long_double(&f, 0.13, family_name[fam], 0.1, n);
+            }
+#endif
+
+    /* Extremes: OK with finite coefficients and max|p| < 1, or E_UNSTABLE; never NaN. */
+    const double edges[][2] = { { 0.5 - 1e-9, 0.0 }, { nextafter(0.5, 0.0), 0.0 }, { 1e-12, 0.0 },
+                                { 0.25, nextafter(0.25, 1.0) }, { 0.25, 0.25 + 1e-9 }, { 1e-12, 0.49 },
+                                { 0.1, nextafter(0.5, 0.0) } };
+    const double rr[2][4] = { { 1e-12, 1e-3, 20.0, 200.0 }, { 1e-3, 1.0, 150.0, 300.0 } };
+    int n_ok = 0, n_unstable = 0;
+    for (int fam = DSPW_CHEBY1; fam <= DSPW_CHEBY2; ++fam)
+        for (int t = DSPW_LOWPASS; t <= DSPW_BANDSTOP; ++t)
+            for (size_t e = 0; e < sizeof edges / sizeof *edges; ++e)
+                for (int j = 0; j < 4; ++j)
+                    for (int n = 1; n <= 16; n += 15) {
+                        const int band = t >= DSPW_BANDPASS;
+                        if (band != (edges[e][1] > 0.0))
+                            continue;
+                        const spec sp = { (dspw_type)t, 1.0, edges[e][0], edges[e][1], n, (dspw_family)fam,
+                                          rr[fam - DSPW_CHEBY1][j] };
+                        const dspw_status st = design(&f, &sp);
+                        CHECK(st == DSPW_OK || st == DSPW_E_UNSTABLE, "%s %s f1=%.17g N=%d r=%g: %s",
+                              family_name[fam], type_name[t], sp.f1, n, sp.r, dspw_status_string(st));
+                        if (st != DSPW_OK) {
+                            n_unstable += st == DSPW_E_UNSTABLE;
+                            continue;
+                        }
+                        ++n_ok;
+                        int finite = 1;
+                        for (int k = 0; k < f.n_sections; ++k)
+                            finite &= isfinite(f.sos[k].b0) && isfinite(f.sos[k].b1) && isfinite(f.sos[k].b2) &&
+                                      isfinite(f.sos[k].a1) && isfinite(f.sos[k].a2);
+                        CHECK(finite && dspw_max_pole_radius(&f) < 1.0, "%s %s f1=%.17g N=%d r=%g: not finite/stable",
+                              family_name[fam], type_name[t], sp.f1, n, sp.r);
+                    }
+    printf("chebyshev extremes: %d ok, %d unstable\n", n_ok, n_unstable);
+}
+
 int main(void)
 {
     test_invalid_arguments();
@@ -687,10 +1050,17 @@ int main(void)
     test_stability_boundary();
     test_phase_limit();
     test_phase_any_grid();
+    test_cheby_misc();
+    test_cheby_grid();
     printf("max fraction of bound used: realised vs ideal");
     for (int t = DSPW_LOWPASS; t <= LAST_TYPE; ++t)
         printf(" %s %.3g", type_name[t], usage_ideal[t]);
     printf(", evaluator vs long double %.3g\n", usage_eval);
+    printf("chebyshev realised vs ideal:");
+    for (int fam = DSPW_CHEBY1; fam <= DSPW_CHEBY2; ++fam)
+        for (int t = DSPW_LOWPASS; t <= LAST_TYPE; ++t)
+            printf(" %s-%s %.3g", family_name[fam], type_name[t], usage_cheb[fam][t]);
+    printf(", zero angles %.3g\n", usage_zero);
     printf("%d failure(s)\n", failures);
     return failures != 0;
 }

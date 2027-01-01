@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Test helper: prints one design as plain text for tests/reference_scipy.py.
- * Usage: ref_dump type fs f1 f2 order n_freq n_time  < n_freq frequencies [Hz]
+ * Usage: ref_dump type fs f1 f2 order n_freq n_time [family r_db]  < n_freq frequencies [Hz]
  *   type: lowpass | highpass | bandpass | bandstop; f2 is ignored by low-pass and high-pass.
+ *   family: butter (default) | cheby1 | cheby2; r_db is Rp (cheby1) or Rs (cheby2).
  */
 #include "dspw/dspw.h"
 
@@ -11,8 +12,8 @@
 
 int main(int argc, char **argv)
 {
-    if (argc != 8) {
-        fprintf(stderr, "usage: %s type fs f1 f2 order n_freq n_time\n", argv[0]);
+    if (argc != 8 && argc != 10) {
+        fprintf(stderr, "usage: %s type fs f1 f2 order n_freq n_time [family r_db]\n", argv[0]);
         return 2;
     }
     const char *type = argv[1];
@@ -25,7 +26,19 @@ int main(int argc, char **argv)
     }
     dspw_filter f;
     dspw_status st;
-    if (!strcmp(type, "lowpass"))
+    const char *family = argc == 10 ? argv[8] : "butter";
+    const double r_db = argc == 10 ? strtod(argv[9], NULL) : 0.0;
+    const char *types[] = { "lowpass", "highpass", "bandpass", "bandstop" };
+    int t = 0;
+    while (t < 4 && strcmp(type, types[t]))
+        ++t;
+    if (strcmp(family, "butter")) {
+        if (t == 4 || (strcmp(family, "cheby1") && strcmp(family, "cheby2"))) {
+            fprintf(stderr, "unknown type %s or family %s\n", type, family);
+            return 2;
+        }
+        st = (family[5] == '1' ? dspw_cheby1 : dspw_cheby2)(&f, (dspw_type)t, fs, fc, f2, order, r_db);
+    } else if (!strcmp(type, "lowpass"))
         st = dspw_butter_lowpass(&f, fs, fc, order);
     else if (!strcmp(type, "highpass"))
         st = dspw_butter_highpass(&f, fs, fc, order);

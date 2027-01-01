@@ -1,9 +1,9 @@
 # Roadmap
 
-Ordered roughly by value. Nothing here is implemented in 0.2.0.
+Ordered roughly by value. Nothing here is implemented in 0.3.0.
 
 ## Design
-- Chebyshev I/II and elliptic families.
+- Elliptic (Cauer) family.
 - Order estimation from a specification (passband ripple, stopband attenuation, edges).
 - FIR design (windowed, Parks–McClellan).
 

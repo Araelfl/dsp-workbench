@@ -36,6 +36,7 @@ const QColor cStep(0x8f, 0xc9, 0x70);  // green
 const QColor cRef(0x7a, 0x80, 0x87);   // reference lines
 
 const char *const kTypeNames[] = { "Low-pass", "High-pass", "Band-pass", "Band-stop" };
+const char *const kFamilyNames[] = { "Butterworth", "Chebyshev I", "Chebyshev II" }; // dspw_family order
 
 bool isBand(int type) { return type == DSPW_BANDPASS || type == DSPW_BANDSTOP; }
 
@@ -113,6 +114,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     // Parameters. Keyboard tracking off: values apply on Enter / focus change / step,
     // so typing "48000" does not pass through fs = 4 and clamp fc.
+    family_ = new QComboBox;
+    for (const char *n : kFamilyNames)
+        family_->addItem(QString::fromLatin1(n));
     type_ = new QComboBox;
     for (const char *n : kTypeNames)
         type_->addItem(QString::fromLatin1(n));
@@ -141,14 +145,33 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     order_->setKeyboardTracking(false);
     order_->setAlignment(Qt::AlignRight);
     order_->setFont(mono);
+    // Passband ripple (Chebyshev I) and stopband attenuation (Chebyshev II): one spin box
+    // each, so switching family keeps both values.
+    rp_ = new QDoubleSpinBox;
+    rp_->setRange(0.001, 200.0);
+    rp_->setValue(1.0);
+    rs_ = new QDoubleSpinBox;
+    rs_->setRange(0.001, 200.0);
+    rs_->setValue(40.0);
+    for (QDoubleSpinBox *s : { rp_, rs_ }) {
+        s->setDecimals(3);
+        s->setSuffix(QStringLiteral(" dB"));
+        s->setStepType(QAbstractSpinBox::AdaptiveDecimalStepType);
+        s->setKeyboardTracking(false);
+        s->setAlignment(Qt::AlignRight);
+        s->setFont(mono);
+    }
 
     auto *form = new QFormLayout;
     form->setLabelAlignment(Qt::AlignLeft);
+    form->addRow(QStringLiteral("Filter family"), family_);
     form->addRow(QStringLiteral("Filter type"), type_);
     form->addRow(QStringLiteral("Sampling frequency  fs"), fs_);
     form->addRow(QStringLiteral("Cutoff (-3.01 dB)  fc"), fc_);
     form->addRow(QStringLiteral("Upper edge (-3.01 dB)  f2"), fc2_);
     form->addRow(QStringLiteral("Prototype order  N"), order_);
+    form->addRow(QStringLiteral("Passband ripple  Rp"), rp_);
+    form->addRow(QStringLiteral("Stopband attenuation  Rs"), rs_);
     form_ = form;
 
     summary_ = new QLabel;
@@ -223,11 +246,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         fc2_->setMaximum(0.5 * fs - 0.001);
         recompute();
     });
-    connect(type_, &QComboBox::currentIndexChanged, this, [this] {
-        updateFields();
-        recompute();
-    });
-    for (QDoubleSpinBox *s : { fc_, fc2_ })
+    for (QComboBox *c : { family_, type_ })
+        connect(c, &QComboBox::currentIndexChanged, this, [this] {
+            updateFields();
+            recompute();
+        });
+    for (QDoubleSpinBox *s : { fc_, fc2_, rp_, rs_ })
         connect(s, &QDoubleSpinBox::valueChanged, this, [this] { recompute(); });
     connect(order_, &QSpinBox::valueChanged, this, [this] { recompute(); });
     updateFields();
@@ -236,21 +260,41 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
 void MainWindow::updateFields()
 {
-    const int type = type_->currentIndex();
+    const int type = type_->currentIndex(), family = family_->currentIndex();
     const bool band = isBand(type);
-    title_->setText(QStringLiteral("BUTTERWORTH %1").arg(QString::fromLatin1(kTypeNames[type]).toUpper()));
+    title_->setText(QStringLiteral("%1 %2")
+                        .arg(QString::fromLatin1(kFamilyNames[family]), QString::fromLatin1(kTypeNames[type]))
+                        .toUpper());
+    // The edge frequencies are where |H| crosses the family's characteristic level:
+    // -3.01 dB (Butterworth), -Rp at the passband edges (Chebyshev I), -Rs at the
+    // stopband edges (Chebyshev II).
+    const QString level = family == DSPW_CHEBY1 ? QStringLiteral("-Rp")
+                          : family == DSPW_CHEBY2 ? QStringLiteral("-Rs")
+                                                  : QStringLiteral("-3.01 dB");
+    const QString single = family == DSPW_CHEBY1 ? QStringLiteral("Passband edge")
+                           : family == DSPW_CHEBY2 ? QStringLiteral("Stopband edge")
+                                                   : QStringLiteral("Cutoff");
     static_cast<QLabel *>(form_->labelForField(fc_))
-        ->setText(band ? QStringLiteral("Lower edge (-3.01 dB)  f1") : QStringLiteral("Cutoff (-3.01 dB)  fc"));
-    form_->labelForField(fc2_)->setVisible(band); // QFormLayout::setRowVisible needs Qt 6.4
-    fc2_->setVisible(band);
+        ->setText(band ? QStringLiteral("Lower edge (%1)  f1").arg(level)
+                       : QStringLiteral("%1 (%2)  fc").arg(single, level));
+    static_cast<QLabel *>(form_->labelForField(fc2_))->setText(QStringLiteral("Upper edge (%1)  f2").arg(level));
+    // QFormLayout::setRowVisible needs Qt 6.4
+    const std::pair<QWidget *, bool> rows[] = { { fc2_, band },
+                                                { rp_, family == DSPW_CHEBY1 },
+                                                { rs_, family == DSPW_CHEBY2 } };
+    for (const auto &[field, visible] : rows) {
+        form_->labelForField(field)->setVisible(visible);
+        field->setVisible(visible);
+    }
     // final order 2N <= DSPW_MAX_ORDER for band filters
     order_->setMaximum(band ? DSPW_MAX_ORDER / 2 : DSPW_MAX_ORDER);
 }
 
-void MainWindow::setParameters(double fs, double fc, int order, int type, double f2)
+void MainWindow::setParameters(double fs, double fc, int order, int type, double f2, int family, double r)
 {
     {
-        const QSignalBlocker b0(type_), b1(fs_), b2(fc_), b3(order_), b4(fc2_);
+        const QSignalBlocker b0(type_), b1(fs_), b2(fc_), b3(order_), b4(fc2_), b5(family_), b6(rp_), b7(rs_);
+        family_->setCurrentIndex(family);
         type_->setCurrentIndex(type);
         updateFields();
         fs_->setValue(fs);
@@ -260,6 +304,8 @@ void MainWindow::setParameters(double fs, double fc, int order, int type, double
         if (f2 > 0.0)
             fc2_->setValue(f2);
         order_->setValue(order);
+        if (r > 0.0)
+            (family == DSPW_CHEBY2 ? rs_ : rp_)->setValue(r);
     }
     recompute();
 }
@@ -269,16 +315,22 @@ QString MainWindow::summaryText() const { return summary_->text(); }
 void MainWindow::recompute()
 {
     const double fs = fs_->value(), fc = fc_->value(), f2 = fc2_->value();
-    const int type = type_->currentIndex(), proto = order_->value();
+    const int type = type_->currentIndex(), proto = order_->value(), family = family_->currentIndex();
     const bool band = isBand(type);
+    const double rdb = family == DSPW_CHEBY1 ? rp_->value() : rs_->value();
     dspw_filter f;
     dspw_status st = DSPW_E_NULL;
-    switch (type) {
-    case DSPW_LOWPASS: st = dspw_butter_lowpass(&f, fs, fc, proto); break;
-    case DSPW_HIGHPASS: st = dspw_butter_highpass(&f, fs, fc, proto); break;
-    case DSPW_BANDPASS: st = dspw_butter_bandpass(&f, fs, fc, f2, proto); break;
-    case DSPW_BANDSTOP: st = dspw_butter_bandstop(&f, fs, fc, f2, proto); break;
-    }
+    if (family == DSPW_CHEBY1)
+        st = dspw_cheby1(&f, dspw_type(type), fs, fc, f2, proto, rdb);
+    else if (family == DSPW_CHEBY2)
+        st = dspw_cheby2(&f, dspw_type(type), fs, fc, f2, proto, rdb);
+    else
+        switch (type) {
+        case DSPW_LOWPASS: st = dspw_butter_lowpass(&f, fs, fc, proto); break;
+        case DSPW_HIGHPASS: st = dspw_butter_highpass(&f, fs, fc, proto); break;
+        case DSPW_BANDPASS: st = dspw_butter_bandpass(&f, fs, fc, f2, proto); break;
+        case DSPW_BANDSTOP: st = dspw_butter_bandstop(&f, fs, fc, f2, proto); break;
+        }
     if (st != DSPW_OK && st != DSPW_E_UNSTABLE) {
         const QString msg = QStringLiteral("ERROR  %1").arg(dspw_status_string(st));
         summary_->setText(msg);
@@ -299,12 +351,16 @@ void MainWindow::recompute()
         magPts[i] = { fr[i], db[i] };
         phPts[i] = { fr[i], ph[i] * 180.0 / kPi };
     }
-    const double half = 0.5 * fs, minus3 = -10.0 * std::log10(2.0);
-    const double dbLo = -120.0, dbHi = 6.0;
+    // Reference line at the characteristic level of the edges (see updateFields).
+    const double half = 0.5 * fs, level = family == DSPW_BUTTERWORTH ? -10.0 * std::log10(2.0) : -rdb;
+    const QString levelName = family == DSPW_CHEBY1   ? QStringLiteral("-Rp = %1 dB").arg(-rdb, 0, 'g', 6)
+                              : family == DSPW_CHEBY2 ? QStringLiteral("-Rs = %1 dB").arg(-rdb, 0, 'g', 6)
+                                                      : QStringLiteral("-3.01 dB");
+    const double dbLo = std::min(-120.0, level - 40.0), dbHi = 6.0;
     mag_->setRanges(std::pair(0.0, half), std::pair(dbLo, dbHi));
     const auto [phLo, phHi] = std::minmax_element(ph.begin(), ph.end());
-    QVector<PlotWidget::Series> magS = { { QStringLiteral("-3.01 dB"), { { 0.0, minus3 }, { half, minus3 } },
-                                           cRef, PlotWidget::Style::Dashed } };
+    QVector<PlotWidget::Series> magS = { { levelName, { { 0.0, level }, { half, level } }, cRef,
+                                           PlotWidget::Style::Dashed } };
     QVector<PlotWidget::Series> phS;
     for (const double e : band ? std::vector<double>{ fc, f2 } : std::vector<double>{ fc }) {
         const QString name = QStringLiteral("%1 = %2 Hz")
@@ -352,9 +408,15 @@ void MainWindow::recompute()
     imp_->setRanges(std::pair(-0.5, nt - 0.5), std::nullopt);
     imp_->setSeries({ { QStringLiteral("h[n]"), hPts, cMag, PlotWidget::Style::Stem } });
     step_->setRanges(std::pair(-0.5, nt - 0.5), std::nullopt);
-    const double h1 = type == DSPW_LOWPASS || type == DSPW_BANDSTOP ? 1.0 : 0.0; // step settles to H(1)
+    // The step settles to H(1): 0 or 1, or 10^(-Rp/20) for Chebyshev I LP/BS of even order.
+    double h1 = 1.0;
+    for (int k = 0; k < f.n_sections; ++k) {
+        const dspw_biquad &b = f.sos[k];
+        h1 *= (b.b0 + b.b1 + b.b2) / (1.0 + b.a1 + b.a2);
+    }
     step_->setSeries({
-        { QStringLiteral("H(1) = %1").arg(h1), { { 0.0, h1 }, { nt - 1.0, h1 } }, cRef, PlotWidget::Style::Dashed },
+        { QStringLiteral("H(1) = %1").arg(h1, 0, 'g', 10), { { 0.0, h1 }, { nt - 1.0, h1 } }, cRef,
+          PlotWidget::Style::Dashed },
         { QStringLiteral("s[n]"), sPts, cStep, PlotWidget::Style::Stem },
     });
 
@@ -371,6 +433,13 @@ void MainWindow::recompute()
     default: probes = { { "|H(0)|   ", 0.0 }, { "|H(f1)|  ", fc }, { "|H(f2)|  ", f2 }, { "|H(f0)|  ", f0 } };
     }
     QStringList lines;
+    lines << QStringLiteral("family    %1").arg(QString::fromLatin1(kFamilyNames[family]));
+    if (family == DSPW_BUTTERWORTH)
+        lines << QStringLiteral("edges     |H| = -3.01 dB (half power)");
+    else
+        lines << QStringLiteral("%1        %2 dB").arg(family == DSPW_CHEBY1 ? "Rp" : "Rs").arg(num(rdb))
+              << QStringLiteral("edges     |H| = -%1 (%2 edges)")
+                     .arg(family == DSPW_CHEBY1 ? "Rp" : "Rs", family == DSPW_CHEBY1 ? "passband" : "stopband");
     lines << QStringLiteral("method    bilinear, edges prewarped");
     if (band)
         lines << QStringLiteral("f1/fs     %1").arg(num(fc / fs)) << QStringLiteral("f2/fs     %1").arg(num(f2 / fs))
