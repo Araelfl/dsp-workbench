@@ -9,7 +9,7 @@ Notation: `fs` sampling frequency [Hz], `fc` cutoff [Hz], `N` order,
 
 ## 1. Scope and assumptions
 
-* Butterworth **low-pass** only, `1 ≤ N ≤ 32`, `0 < fc < fs/2` (open interval).
+* Butterworth **low-pass** and **high-pass** (§10), `1 ≤ N ≤ 32`, `0 < fc < fs/2` (open interval).
 * All arithmetic is IEEE-754 binary64 (`double`), round-to-nearest.
 * The realised filter is the cascade of second-order sections whose
   coefficients are stored in `dspw_filter`. Analysis functions (§5–§7) work
@@ -188,7 +188,7 @@ input `u[n]`, zero state. Consequently `s[n] = Σ_{m≤n} h[m]` and
 | Condition | Effect | Engine behaviour |
 |---|---|---|
 | `fc/fs → 0` | `1 + a₁ + a₂ = 4w²/d ≈ 4w²` must be represented by coefficients of magnitude ≈ 2 with absolute error ≈ ε. Relative error of each section's DC gain ≈ ε/w². | Accuracy of the realised response degrades as `1/w²` (bound B(f) below). At about `fc/fs < 2.5·10⁻⁹` (N ≥ 2) the stored coefficients are no longer stable: `DSPW_E_UNSTABLE`. |
-| `fc → fs/2` | Mirror image: `1 − a₁ + a₂ ≈ 4/w²`. Also, `a₁ ≈ 1 − 2/w` carries w only to a relative accuracy of ≈ ε·w/2. So the realised cutoff is defined to about ε·w, and computing `w = tan(π fc/fs)` directly (error ≈ 3ε·w) costs nothing beyond that. | Same, with `w` replaced by `1/w`. About `1/2 − fc/fs < 3·10⁻⁹` (N ≥ 2) gives `DSPW_E_UNSTABLE`. |
+| `fc → fs/2` | Mirror image: `1 − a₁ + a₂ ≈ 4/w²`. Also, `a₁ ≈ 1 − 2/w` carries w only to a relative accuracy of ≈ ε·w/2, which moves the poles (covered by B(f)). `w` itself is computed as `1/tan(π(1/2 − fc/fs))` above `fs/4`: `tan(π fc/fs)` would be off by ≈ ε·w relative, because `π fc/fs` rounds near π/2. For the low-pass that error only affects the narrow stopband next to Nyquist. For the high-pass it scales the whole stopband (`|H| ∝ w^{−N}` there, §10): with the plain form the unit test measured up to 250× its bound (3.4·10⁻¹¹ dB at fc/fs = 0.49999, N = 1). | Same, with `w` replaced by `1/w`. About `1/2 − fc/fs < 3·10⁻⁹` (N ≥ 2) gives `DSPW_E_UNSTABLE`. |
 | First order (N = 1) | `a₁ = −(1−w)/(1+w)` stays representable down to `w ≈ ε`. | Stable to `fc/fs ≈ 2·10⁻¹⁷`. |
 | Clustered poles | Pole location error `ε/(2|Im p|)` (§6). | Poles are reported as realised. |
 
@@ -220,7 +220,10 @@ ill-conditioned one gets only the slack its conditioning implies.
   `r = f/fs` (the frequency requested), evaluated in 80-bit precision. The bound is
   `16ε·T/|P|` per polynomial, where T is the magnitude of the terms actually summed.
 * scipy (`reference_scipy.py`): the same structure, with the numerator term added,
-  because scipy evaluates both polynomials naively.
+  because scipy evaluates both polynomials naively. scipy computes `w = tan(π fc/fs)`
+  directly (see the table above), so the design comparison adds that cutoff error:
+  `2 ε (1 + x/(sin x cos x)) · |∂ ln|H| / ∂ ln w|` per edge, with `x = π fc/fs` and the
+  sensitivity taken from the ideal formula.
 
 The fraction of each bound actually used is printed by the tests and recorded in
 validation.md. Each bound was also checked by mutation: deliberate errors of
@@ -230,6 +233,33 @@ recursion are all detected.
 Not covered: single-precision or fixed-point realisations (coefficient
 quantisation, section scaling and ordering for limited headroom, limit
 cycles). These are on the roadmap and need their own analysis.
+
+## 10. High-pass
+
+The low-pass to high-pass transform `q → w²/q` is not needed explicitly. With the
+normalised prototype poles `s_k = e^{jθ_k}` the high-pass poles are `w / s_k = w · conj(s_k)`, and the set `{s_k}` is closed under conjugation, so **the
+high-pass has exactly the poles of the low-pass with the same w**. The N zeros move
+from `q = ∞` (`z = −1`) to `q = 0` (`z = +1`):
+
+    |H(e^{jω})|² = 1 / (1 + (w / tan(ω/2))^{2N})        (−3.0103 dB at fc exactly)
+
+Sections use the denominators of §4 unchanged and
+
+    H_k(z) = g (1 − 2z⁻¹ + z⁻²) / (1 + a₁ z⁻¹ + a₂ z⁻²),   g = 1/d
+    H₀(z)  = g (1 − z⁻¹) / (1 + a₁ z⁻¹),                   g = 1/(1 + w)      (odd N)
+
+because `1 − a₁ + a₂ = |1 + p|² = 4/d` (the same algebra as `1 + a₁ + a₂ = 4w²/d`) and
+`1 − a₁ = 2/(1 + w)`. Each section has **unity gain at Nyquist**. The numerator
+coefficients are exact multiples of `g`, so the zeros come out bit-exactly at `z = +1`.
+
+Phase: each numerator phasor of a second-order section is `−4g s²` (real, negative),
+so it contributes exactly π; the first-order section contributes `atan2(2gsc, −2gs²)`.
+The phase tends to `+N·90°` as `f → 0⁺` and to `0` at Nyquist. At `f = 0` exactly H is 0,
+the numerator phasor is `0 + 0j`, and the phase value returned there is not the limit.
+
+Limitations are those of the low-pass (same denominators, same stability thresholds).
+The stopband is now on the DC side, so the level there depends on w directly; see the
+`fc → fs/2` row of §9.
 
 ## References
 

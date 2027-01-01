@@ -13,6 +13,8 @@
 extern "C" {
 #endif
 
+/* Maximum final order of H(z) (number of poles). Band filters double the prototype
+ * order, so their prototype order is limited to DSPW_MAX_ORDER / 2. */
 #define DSPW_MAX_ORDER 32
 #define DSPW_MAX_SECTIONS ((DSPW_MAX_ORDER + 1) / 2)
 /* Magnitudes below 10^(DSPW_DB_FLOOR/20) (including exact zeros) are reported as this. */
@@ -22,8 +24,8 @@ typedef enum {
     DSPW_OK = 0,
     DSPW_E_NULL,    /* a required pointer argument is NULL */
     DSPW_E_FS,      /* sampling frequency not finite or <= 0 */
-    DSPW_E_FC,      /* cutoff not finite or outside the open interval (0, fs/2) */
-    DSPW_E_ORDER,   /* order outside [1, DSPW_MAX_ORDER] */
+    DSPW_E_FC,      /* a cutoff not finite or outside (0, fs/2), or band edges not f1 < f2 */
+    DSPW_E_ORDER,   /* prototype order outside [1, DSPW_MAX_ORDER] (band: [1, DSPW_MAX_ORDER/2]) */
     DSPW_E_UNSTABLE /* realised coefficients put a pole on or outside |z| = 1 */
 } dspw_status;
 
@@ -31,19 +33,28 @@ typedef struct {
     double re, im;
 } dspw_complex;
 
+typedef enum {
+    DSPW_LOWPASS = 0,
+    DSPW_HIGHPASS
+} dspw_type;
+
 /* One section:  H(z) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2).
  * A first-order section has b2 = a2 = 0. a0 is always 1 and not stored. */
 typedef struct {
     double b0, b1, b2, a1, a2;
 } dspw_biquad;
 
-/* Cascade of second-order sections (SOS). The overall response is the product
- * of the sections; the overall gain is distributed (each section has unity DC gain). */
+/* Cascade of second-order sections (SOS). The overall response is the product of the
+ * sections; the gain is distributed so that every section has unity gain in the passband
+ * (at DC for low-pass, at Nyquist for high-pass). */
 typedef struct {
-    double fs;      /* sampling frequency [Hz] */
-    double fc;      /* -3.0103 dB cutoff frequency [Hz] */
-    int order;      /* filter order N */
-    int n_sections; /* ceil(N / 2) */
+    dspw_type type;
+    double fs;        /* sampling frequency [Hz] */
+    double fc;        /* -3.0103 dB cutoff frequency [Hz] */
+    double fc2;       /* reserved for band filters; 0 for low-pass and high-pass */
+    int proto_order;  /* order N of the analog Butterworth prototype */
+    int order;        /* final order of H(z), i.e. number of poles (= N for LP/HP) */
+    int n_sections;   /* ceil(order / 2) */
     dspw_biquad sos[DSPW_MAX_SECTIONS];
 } dspw_filter;
 
@@ -59,6 +70,10 @@ const char *dspw_status_string(dspw_status s);
  * On any error *f is left unchanged, except for DSPW_E_UNSTABLE, where *f holds the
  * (unusable) coefficients for inspection. */
 dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order);
+
+/* N-th order Butterworth high-pass, same method and error semantics: |H| = 1/sqrt(2) at fc,
+ * unity gain at Nyquist, N zeros at z = +1. It has the same poles as the low-pass. */
+dspw_status dspw_butter_highpass(dspw_filter *f, double fs, double fc, int order);
 
 /* Frequency response at n frequencies freq_hz[i] (Hz, any order, any value).
  * mag_db[i] = 20 log10 |H|, floored at DSPW_DB_FLOOR.

@@ -4,9 +4,9 @@
  */
 #include "dspw/dspw.h"
 
-#include <math.h>
+#include "internal.h"
 
-#define DSPW_PI 3.14159265358979323846
+#include <math.h>
 
 const char *dspw_status_string(dspw_status s)
 {
@@ -14,14 +14,24 @@ const char *dspw_status_string(dspw_status s)
     case DSPW_OK: return "ok";
     case DSPW_E_NULL: return "null pointer argument";
     case DSPW_E_FS: return "sampling frequency must be finite and > 0";
-    case DSPW_E_FC: return "cutoff must be finite and in (0, fs/2)";
-    case DSPW_E_ORDER: return "order must be in [1, 32]";
+    case DSPW_E_FC: return "cutoffs must be finite, in (0, fs/2), with f1 < f2";
+    case DSPW_E_ORDER: return "order must be in [1, 32] (band filters: prototype [1, 16])";
     case DSPW_E_UNSTABLE: return "realised filter is unstable (pole radius rounds to >= 1)";
     }
     return "unknown status";
 }
 
-dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order)
+/* tan(pi r) for 0 < r < 1/2 with full relative precision: above r = 1/4 the complement
+ * 1/2 - r is exact (Sterbenz), while pi r rounded near pi/2 would give tan a relative error
+ * of about eps tan(pi r). The high-pass stopband level is proportional to w^-2N, so that
+ * error would show directly there (docs/math.md, section 9). */
+static double tan_pi(double r) { return r > 0.25 ? 1.0 / tan(DSPW_PI * (0.5 - r)) : tan(DSPW_PI * r); }
+
+/* Low-pass and high-pass share the poles: for Butterworth w / s_k = w conj(s_k), and the
+ * pole set is closed under conjugation (docs/math.md, section 10). Only numerators and
+ * gains differ. */
+static dspw_status lowpass_highpass(dspw_filter *f, dspw_type type, double fs, double fc,
+                                    int order)
 {
     if (!f)
         return DSPW_E_NULL;
@@ -35,16 +45,18 @@ dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order)
     /* Prewarped cutoff normalised by 2 fs:  w = Wc / (2 fs) = tan(pi fc / fs).
      * Working with q = s / (2 fs) makes the bilinear map z = (1 + q) / (1 - q)
      * independent of fs, so fs never enters the arithmetic beyond this ratio. */
-    const double w = tan(DSPW_PI * (fc / fs));
+    const double w = tan_pi(fc / fs);
+    const int hp = type == DSPW_HIGHPASS;
     const int n_pairs = order / 2;
-    dspw_filter r = { .fs = fs, .fc = fc, .order = order, .n_sections = 0 };
+    dspw_filter r = { .type = type, .fs = fs, .fc = fc, .proto_order = order, .order = order };
 
     /* Odd order: real analog pole q = -w  ->  z = (1 - w) / (1 + w).
-     * H1(z) = g (1 + z^-1) / (1 + a1 z^-1), g = w / (1 + w) gives H1(1) = 1. */
+     * LP: H1(z) = g (1 + z^-1) / (1 + a1 z^-1), g = w / (1 + w) gives H1(1) = 1.
+     * HP: H1(z) = g (1 - z^-1) / (1 + a1 z^-1), g = 1 / (1 + w) gives H1(-1) = 1. */
     if (order % 2) {
-        const double g = w / (1.0 + w);
+        const double g = (hp ? 1.0 : w) / (1.0 + w);
         r.sos[r.n_sections++] = (dspw_biquad){
-            .b0 = g, .b1 = g, .b2 = 0.0, .a1 = -(1.0 - w) / (1.0 + w), .a2 = 0.0
+            .b0 = g, .b1 = hp ? -g : g, .b2 = 0.0, .a1 = -(1.0 - w) / (1.0 + w), .a2 = 0.0
         };
     }
 
@@ -58,12 +70,23 @@ dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order)
         const double d = (1.0 - qr) * (1.0 - qr) + qi * qi;       /* |1 - q|^2 */
         const double a1 = -2.0 * (1.0 - w) * (1.0 + w) / d;       /* -2 Re p */
         const double a2 = ((1.0 + qr) * (1.0 + qr) + qi * qi) / d; /* |p|^2 */
-        const double g = w * w / d;                               /* (1 + a1 + a2) / 4 */
+        /* LP: (1 + a1 + a2) / 4 = w^2 / d.  HP: (1 - a1 + a2) / 4 = 1 / d. */
+        const double g = hp ? 1.0 / d : w * w / d;
         r.sos[r.n_sections++] = (dspw_biquad){
-            .b0 = g, .b1 = 2.0 * g, .b2 = g, .a1 = a1, .a2 = a2
+            .b0 = g, .b1 = hp ? -2.0 * g : 2.0 * g, .b2 = g, .a1 = a1, .a2 = a2
         };
     }
 
     *f = r;
     return dspw_is_stable(f) ? DSPW_OK : DSPW_E_UNSTABLE;
+}
+
+dspw_status dspw_butter_lowpass(dspw_filter *f, double fs, double fc, int order)
+{
+    return lowpass_highpass(f, DSPW_LOWPASS, fs, fc, order);
+}
+
+dspw_status dspw_butter_highpass(dspw_filter *f, double fs, double fc, int order)
+{
+    return lowpass_highpass(f, DSPW_HIGHPASS, fs, fc, order);
 }

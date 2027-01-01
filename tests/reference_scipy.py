@@ -29,8 +29,8 @@ EPS = np.finfo(float).eps
 GAMMA = 8 * EPS  # per-coefficient relative error of one design (a few roundings)
 
 # (fs, fc, order): typical audio, odd/even, fc = fs/4 (w = 1), near Nyquist,
-# very low cutoff, maximum order, non-audio scales.
-CASES = [
+# very low cutoff, maximum order, non-audio scales. Run for low-pass and high-pass.
+LP_HP = [
     (48000.0, 1000.0, n) for n in range(1, 11)
 ] + [
     (44100.0, 11025.0, 5),
@@ -45,7 +45,9 @@ CASES = [
     (1.0, 1e-3, 32),
     (2e9, 3.3e8, 9),
 ]
-NF, NT = 2048, 4096
+# (btype, fs, edges, prototype order)
+CASES = [(t, fs, (fc,), n) for t in ("lowpass", "highpass") for fs, fc, n in LP_HP]
+NT = 4096
 failures = 0
 usage_max = {}
 
@@ -54,6 +56,10 @@ def check(name, tag, err, bound):
     """err, bound: arrays (or scalars) of the same shape; fail where err > bound."""
     global failures
     err, bound = np.atleast_1d(err), np.atleast_1d(bound)
+    if err.size == 0:
+        failures += 1
+        print(f"FAIL {tag}: {name} has nothing to compare")
+        return 0.0
     u = float(np.max(err / bound))
     usage_max[name] = max(usage_max.get(name, 0.0), u)
     if u > 1.0:
@@ -61,6 +67,44 @@ def check(name, tag, err, bound):
         i = int(np.argmax(err / bound))
         print(f"FAIL {tag}: {name} error {err[i]:.3e} > bound {bound[i]:.3e}")
     return u
+
+
+def freq_grid(fs, edges):
+    """Linear grid plus points approaching each edge geometrically from both sides, so
+    that narrow bands (e.g. a high-pass 1 Hz below Nyquist) are sampled too."""
+    g = [np.linspace(0.0, fs / 2, 2048, endpoint=False), np.array(edges)]
+    t = np.geomspace(1e-9, 1.0, 64, endpoint=False)
+    for e in edges:
+        g += [e - e * t, e + (fs / 2 - e) * t]
+    f = np.unique(np.concatenate(g))
+    return f[(f >= 0) & (f < fs / 2)]
+
+
+def ideal_abs(btype, fs, edges, n, f, scale=(1.0, 1.0)):
+    """|H| of the ideal prewarped Butterworth (docs/math.md sections 3, 10), with the
+    prewarped edges w_i optionally scaled, to measure the sensitivity to them."""
+    om = np.tan(np.pi * f / fs)
+    w = [np.tan(np.pi * e / fs) * s for e, s in zip(edges, scale)]
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        u = {"lowpass": lambda: om / w[0], "highpass": lambda: w[0] / om}[btype]()
+        return 1.0 / np.sqrt(1.0 + np.abs(u) ** (2 * n))
+
+
+def cutoff_terms(btype, fs, edges, n, f):
+    """Relative error of |H| caused by scipy computing w = tan(pi fe/fs) in double:
+    x = pi fe/fs rounds to x (1 + eps), so tan(x) is off by eps x / (sin x cos x) relative,
+    plus 1 eps for tan itself. Sensitivity d ln|H| / d ln w from the ideal formula."""
+    out = np.zeros_like(f)
+    h0 = ideal_abs(btype, fs, edges, n, f)
+    for i, e in enumerate(edges):
+        x = np.pi * e / fs
+        rel_w = EPS * (1 + x / (np.sin(x) * np.cos(x)))
+        sc = [1.0] * len(edges)
+        sc[i] = 1 + 1e-7
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sens = np.abs(np.log(ideal_abs(btype, fs, edges, n, f, sc) / h0)) / 1e-7
+        out += 2 * np.nan_to_num(sens, nan=0.0) * rel_w  # 2: margin on the finite difference
+    return out
 
 
 def section_terms(sos, f, fs):
@@ -88,22 +132,26 @@ def match_roots(a, b):
     return np.array(out)
 
 
-for fs, fc, n in CASES:
-    out = subprocess.run([sys.argv[1], repr(fs), repr(fc), str(n), str(NF), str(NT)],
+for btype, fs, edges, n in CASES:
+    f1, f2 = edges[0], edges[-1]
+    grid = freq_grid(fs, edges)
+    out = subprocess.run([sys.argv[1], btype, repr(fs), repr(f1), repr(f2), str(n), str(len(grid)),
+                          str(NT)], input=" ".join(f"{x:.17g}" for x in grid),
                          check=True, capture_output=True, text=True).stdout
     rows = {}
     for line in out.splitlines():
         key, *vals = line.split()
         rows.setdefault(key, []).append([float(v) for v in vals])
-    tag = f"fs={fs:g} fc={fc:g} N={n}"
+    tag = f"{btype[0].upper()}{'P' if btype.endswith('pass') else 'S'} fs={fs:g} f={','.join(f'{e:g}' for e in edges)} N={n}"
+    wn = edges[0] if len(edges) == 1 else list(edges)
     if rows["status"][0][0] != 0:
         failures += 1
         print(f"FAIL {tag}: status {rows['status']}")
         continue
 
     sos = np.array([[b0, b1, b2, 1.0, a1, a2] for b0, b1, b2, a1, a2 in rows["sos"]])
-    sos_ref = signal.butter(n, fc, fs=fs, output="sos")
-    z_ref, p_ref, _ = signal.butter(n, fc, fs=fs, output="zpk")
+    sos_ref = signal.butter(n, wn, btype, fs=fs, output="sos")
+    z_ref, p_ref, _ = signal.butter(n, wn, btype, fs=fs, output="zpk")
 
     # Poles vs scipy's directly computed poles. A conjugate pair moves by
     # |da1 p + da2| / |p - conj(p)| under coefficient errors da (first order);
@@ -117,9 +165,11 @@ for fs, fc, n in CASES:
         sep = 2 * abs(pk.imag) if s[5] != 0 else 1.0
         bound_p.append(3 * GAMMA * (abs(s[4]) * abs(pk) + abs(s[5]) + 1) / max(sep, 1e-300))
     u_p = check("poles", tag, err_p, np.array(bound_p))
-    if not (np.all(zz == -1.0) and len(zz) == n and np.allclose(z_ref, -1.0)):
+    # Zeros are exact: at z = -1 (LP) or z = +1 (HP), where scipy puts them too.
+    zexp = {"lowpass": -1.0, "highpass": 1.0}[btype]
+    if not (np.all(zz == zexp) and len(zz) == len(p) and np.allclose(z_ref, zexp)):
         failures += 1
-        print(f"FAIL {tag}: zeros not exactly at -1")
+        print(f"FAIL {tag}: zeros not exactly at {zexp:+g}")
 
     f, db, ph = np.array(rows["freq"]).T
     h = 10.0 ** (db / 20.0) * np.exp(1j * ph)
@@ -129,28 +179,39 @@ for fs, fc, n in CASES:
     # The engine reports |H| below -400 dB as -400 dB (DSPW_DB_FLOOR): compare above it.
     live = db > -400.0
     # design: two independent roundings of the same ideal filter -> 2 B(f) |H|,
-    # plus the evaluation error of each side (< B(f) |H| each).
-    u_h = check("H design", tag, np.abs(h - h_ref)[live], 4 * (bnd * np.abs(h_ref))[live])
+    # plus the evaluation error of each side (< B(f) |H| each), plus scipy's cutoff error.
+    bnd_d = 4 * bnd + cutoff_terms(btype, fs, edges, n, f)
+    u_h = check("H design", tag, np.abs(h - h_ref)[live], (bnd_d * np.abs(h_ref))[live])
     # arithmetic: same coefficients, so only evaluation errors (scipy's naive one dominates).
     u_e = check("H arith", tag, np.abs(h - h_same)[live], 2 * (bnd * np.abs(h_same))[live])
     sig = np.abs(h_ref) > 1e-5  # dB and phase are compared where the response is not negligible
     u_db = check("dB", tag, np.abs(db[sig] - 20 * np.log10(np.abs(h_ref[sig]))),
-                 8.6859 * 4 * bnd[sig])
+                 8.6859 * bnd_d[sig])
     # Reference phase: np.unwrap on a grid dense enough that scipy's phase moves < pi/4
     # between neighbours (asserted), sampled at our frequencies. Unwrapping on our coarse
     # grid would itself be ambiguous where the transition band falls between points.
     dense = np.unique(np.concatenate([
         f, np.linspace(0, fs / 2, 200001, endpoint=False),
-        np.geomspace(fc * 1e-4, fs / 2 * (1 - 1e-12), 200000),          # dense near DC
-        fs / 2 - np.geomspace(fs / 2 * 1e-12, fs / 2 - fc * 1e-4, 200000)]))  # near Nyquist
+        np.geomspace(f1 * 1e-4, fs / 2 * (1 - 1e-12), 200000),          # dense near DC
+        fs / 2 - np.geomspace(fs / 2 * 1e-12, fs / 2 - f1 * 1e-4, 200000)]))  # near Nyquist
     _, hd = signal.sosfreqz(sos_ref, worN=dense, fs=fs)
-    phd = np.unwrap(np.angle(hd))
-    # |H| is monotonic, so the compared region |H| > 1e-5 is a prefix of the band; beyond
-    # it scipy's own phase is rounding noise near the zeros at z = -1.
+    # |H| is monotonic on each side of the band, so the compared region |H| > 1e-5 is one
+    # interval; outside it scipy's own phase is rounding noise near the zeros. Unwrap only
+    # inside it.
     pre = np.abs(hd) > 1e-5
+    phd = np.full(len(dense), np.nan)
+    phd[pre] = np.unwrap(np.angle(hd[pre]))
+    assert np.all(np.diff(np.flatnonzero(pre)) == 1), f"{tag}: |H| > 1e-5 is not one interval"
     assert np.max(np.abs(np.diff(phd[pre]))) < np.pi / 4, f"{tag}: reference grid too coarse"
     ph_ref = phd[np.searchsorted(dense, f)]
-    u_ph = check("phase", tag, np.abs(ph[sig] - ph_ref[sig]), 4 * bnd[sig])
+    dph = ph[sig] - ph_ref[sig]
+    # LP: the interval starts at DC, where both phases are 0, so they must agree exactly.
+    # Otherwise the unwrapped reference starts at an arbitrary branch: remove ONE constant
+    # multiple of 2 pi; a spurious 2 pi jump inside the band would still fail. The absolute
+    # branch (limits at DC and fs/2) is checked in test_dsp.c.
+    if btype != "lowpass":
+        dph -= 2 * np.pi * np.round(dph[0] / (2 * np.pi))
+    u_ph = check("phase", tag, np.abs(dph), 4 * bnd[sig])
 
     # Time domain, arithmetic: same coefficients through scipy's sosfilt. Both run
     # TDF-II; rounding noise accumulates with the noise gain sum|h| of the cascade.
