@@ -4,6 +4,7 @@
 // plot output, and saves screenshots.
 #include "MainWindow.h"
 #include "PlotWidget.h"
+#include "dspw/dspw.h"
 
 #include <QApplication>
 #include <QDir>
@@ -36,6 +37,8 @@ int main(int argc, char **argv)
         int order;
         const char *expect; // substring of the summary
         const char *png;    // screenshot name or nullptr
+        int type = DSPW_LOWPASS;
+        double f2 = 0.0;
     };
     const Case cases[] = {
         { 48000, 1000, 4, "status    STABLE", "gui_default.png" },
@@ -48,10 +51,20 @@ int main(int argc, char **argv)
         // Regression (validation.md, issue 5): max|p| = 1 - 6e-12, so the decay length
         // ln(1e-6)/ln(r) ~ 2e12 exceeds INT_MAX; it must clamp to 65536, not overflow.
         { 1e9, 0.001, 1, "time resp 65536 samples", nullptr },
+        { 48000, 1000, 4, "N = 4 prototype, 4 final", "gui_highpass.png", DSPW_HIGHPASS },
+        { 48000, 1000, 4, "N = 4 prototype, 8 final", "gui_bandpass.png", DSPW_BANDPASS, 2000 },
+        { 48000, 1000, 4, "N = 4 prototype, 8 final", "gui_bandstop.png", DSPW_BANDSTOP, 2000 },
+        { 48000, 1000, 4, "|H(f0)|  ", nullptr, DSPW_BANDSTOP, 2000 }, // notch probe shown
+        { 48000, 1000, 16, "status    STABLE", nullptr, DSPW_BANDPASS, 1001 },   // narrow
+        { 48000, 100, 16, "status    STABLE", nullptr, DSPW_BANDSTOP, 23000 },  // wide
+        { 48000, 1000, 32, "N = 16 prototype, 32 final", nullptr, DSPW_BANDPASS, 2000 }, // N clamped
+        { 48000, 2000, 4, "ERROR", nullptr, DSPW_BANDPASS, 1000 },              // f1 > f2
+        { 48000, 23999.999, 8, "status    STABLE", nullptr, DSPW_HIGHPASS },
     };
     char msg[256];
     for (const Case &c : cases) {
-        w.setParameters(c.fs, c.fc, c.order);
+        w.setParameters(c.fs, c.fc, c.order, c.type, c.f2);
+        app.processEvents(); // let the layout resize the summary label, as the event loop would
         // Regression (validation.md, issue 4): wide-pen polylines took seconds per frame
         // on dense ringing traces. Render synchronously and bound the time.
         QElapsedTimer t;
@@ -59,8 +72,8 @@ int main(int argc, char **argv)
         const QPixmap shot = w.grab();
         const qint64 ms = t.elapsed();
         const bool ok = w.summaryText().contains(QString::fromLatin1(c.expect));
-        std::snprintf(msg, sizeof msg, "fs=%g fc=%g N=%d: summary has \"%s\"", c.fs, c.fc,
-                      c.order, c.expect);
+        std::snprintf(msg, sizeof msg, "type %d fs=%g fc=%g f2=%g N=%d: summary has \"%s\"", c.type,
+                      c.fs, c.fc, c.f2, c.order, c.expect);
         check(ok, msg);
         if (!ok)
             std::printf("%s\n", qPrintable(w.summaryText()));
@@ -97,10 +110,20 @@ int main(int argc, char **argv)
         const std::vector<double> g = dspwFrequencyGrid(fs, fc);
         const long in_band = std::count_if(g.begin(), g.end(),
                                            [&](double f) { return f >= 0.5 * fc && f <= 2.0 * fc; });
-        const bool sane = std::is_sorted(g.begin(), g.end()) && g.front() == 0.0 && g.back() < 0.5 * fs;
-        std::snprintf(msg, sizeof msg, "grid fc/fs=1e-3: %ld points in [fc/2, 2fc] (>= 100), sorted, in [0, fs/2)",
+        // DC and Nyquist excluded: the phase of an exact zero (HP, BP at DC) is not its limit.
+        const bool sane = std::is_sorted(g.begin(), g.end()) && g.front() > 0.0 && g.back() < 0.5 * fs;
+        std::snprintf(msg, sizeof msg, "grid fc/fs=1e-3: %ld points in [fc/2, 2fc] (>= 100), sorted, in (0, fs/2)",
                       in_band);
         check(in_band >= 100 && sane, msg);
+    }
+    // A band 1 Hz wide at 48 kHz must be resolved too.
+    {
+        const std::vector<double> g = dspwFrequencyGrid(48000.0, 1000.0, 1001.0);
+        const long in_band = std::count_if(g.begin(), g.end(), [](double f) { return f >= 1000.0 && f <= 1001.0; });
+        const bool sane = std::is_sorted(g.begin(), g.end()) && g.front() > 0.0 && g.back() < 24000.0;
+        std::snprintf(msg, sizeof msg, "grid band [1000, 1001] Hz: %ld points inside (>= 500), sorted, in (0, fs/2)",
+                      in_band);
+        check(in_band >= 500 && sane, msg);
     }
     return failures != 0;
 }

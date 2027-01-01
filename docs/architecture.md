@@ -20,8 +20,9 @@ gui_smoke           ──► dspw_ui
 ## Engine (`dsp/`, target `dspw`)
 
 * Public API: one header, `dsp/include/dspw/dspw.h`.
-* `butterworth.c`: design (math.md §2–4) and status strings.
+* `butterworth.c`: design of LP, HP, BP and BS (math.md §2–4, §10–12) and status strings.
 * `analysis.c`: frequency response, poles/zeros, stability (math.md §5–7).
+* `internal.h`: the half-angle section evaluator shared by both (not public).
 * `filter.c`: sample processing, impulse and step responses (math.md §8).
 
 Design rules:
@@ -38,7 +39,7 @@ Design rules:
 * **Analysis describes what runs.** Poles, zeros, stability and the frequency
   response come from the stored coefficients, not from the ideal design.
 
-To reuse the engine elsewhere, copy `dsp/` (3 `.c` files and 1 header) or
+To reuse the engine elsewhere, copy `dsp/` (3 `.c` files, the public header and `internal.h`) or
 `add_subdirectory(dsp)` and link `dspw`.
 
 ## Visualisation (`plot/`, target `dspw_plot`)
@@ -54,7 +55,8 @@ pens on dense, self-overlapping traces (ringing at fs/2) took seconds to render.
 
 ## Application (`app/`, targets `dspw_ui`, `dsp-workbench`)
 
-`MainWindow` owns the parameter widgets, calls the engine on every change
+`MainWindow` owns the parameter widgets (filter type, fs, one or two edges, prototype
+order; the f2 row is hidden for LP/HP), calls the engine on every change
 (`valueChanged`, with keyboard tracking off so partially typed numbers are not
 applied), and fills the plots. The whole design and analysis takes well under 1 ms,
 so there is no threading or caching. `dspw_ui` is a static library so that
@@ -65,7 +67,7 @@ so there is no threading or caching. `dspw_ui` is a static library so that
 | CTest name | What | Needs |
 |---|---|---|
 | `dsp_unit` | realised vs ideal response, evaluator vs `long double`, phase limit, stability boundary, invalid input, extremes, time-domain identities; tolerances are conditioning-based bounds (math.md §9) | – |
-| `dsp_reference_scipy` | `ref_dump` output compared with `scipy.signal`, split into design and arithmetic differences | Python 3, numpy, scipy (skipped, exit 77, when missing) |
+| `dsp_reference_scipy` | `ref_dump` output compared with `scipy.signal` for all four types, split into design and arithmetic differences | Python 3, numpy, scipy (skipped, exit 77, when missing) |
 | `gui_smoke` | real `MainWindow` (offscreen) through normal and extreme designs; regression checks for render time, subnormal plots, time-response length, frequency grid; saves screenshots in the build tree | Qt |
 
 Python is a test-time dependency only. The product never runs it.

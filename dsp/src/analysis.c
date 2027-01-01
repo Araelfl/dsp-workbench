@@ -4,20 +4,9 @@
  */
 #include "dspw/dspw.h"
 
+#include "internal.h"
+
 #include <math.h>
-
-#define DSPW_PI 3.14159265358979323846
-
-/* e^{j om} P(e^{j om}) for P(z) = c0 + c1 z^-1 + c2 z^-2, with s = sin(om/2), c = cos(om/2).
- * Real part (c0 + c2) cos om + c1, written around om = 0 or om = pi so that the
- * coefficient sum c0 +- c1 + c2 is formed exactly (docs/math.md, section 5). */
-static void section_eval(double c0, double c1, double c2, double s, double c, int near_pi,
-                         double *re, double *im)
-{
-    *re = near_pi ? (c1 - c0 - c2) + 2.0 * (c0 + c2) * c * c
-                  : (c0 + c1 + c2) - 2.0 * (c0 + c2) * s * s;
-    *im = 2.0 * (c0 - c2) * s * c;
-}
 
 void dspw_freqz(const dspw_filter *f, const double *freq_hz, size_t n,
                 double *mag_db, double *phase_rad)
@@ -46,8 +35,8 @@ void dspw_freqz(const dspw_filter *f, const double *freq_hz, size_t n,
         for (int k = 0; k < f->n_sections; ++k) {
             const dspw_biquad *b = &f->sos[k];
             double nr, ni, dr, di;
-            section_eval(b->b0, b->b1, b->b2, s, c, near_pi, &nr, &ni);
-            section_eval(1.0, b->a1, b->a2, s, c, near_pi, &dr, &di);
+            dspw_section_eval(b->b0, b->b1, b->b2, s, c, near_pi, &nr, &ni);
+            dspw_section_eval(1.0, b->a1, b->a2, s, c, near_pi, &dr, &di);
             const double num = hypot(nr, ni);
             if (num == 0.0)
                 zero = 1;

@@ -9,7 +9,9 @@ Notation: `fs` sampling frequency [Hz], `fc` cutoff [Hz], `N` order,
 
 ## 1. Scope and assumptions
 
-* Butterworth **low-pass** only, `1 ≤ N ≤ 32`, `0 < fc < fs/2` (open interval).
+* Butterworth **low-pass** and **high-pass** (§10), `1 ≤ N ≤ 32`, `0 < fc < fs/2` (open interval).
+* Butterworth **band-pass** (§11) and **band-stop** (§12) from a prototype of order
+  `1 ≤ N ≤ 16`: final order `2N`, `0 < f1 < f2 < fs/2`.
 * All arithmetic is IEEE-754 binary64 (`double`), round-to-nearest.
 * The realised filter is the cascade of second-order sections whose
   coefficients are stored in `dspw_filter`. Analysis functions (§5–§7) work
@@ -188,7 +190,7 @@ input `u[n]`, zero state. Consequently `s[n] = Σ_{m≤n} h[m]` and
 | Condition | Effect | Engine behaviour |
 |---|---|---|
 | `fc/fs → 0` | `1 + a₁ + a₂ = 4w²/d ≈ 4w²` must be represented by coefficients of magnitude ≈ 2 with absolute error ≈ ε. Relative error of each section's DC gain ≈ ε/w². | Accuracy of the realised response degrades as `1/w²` (bound B(f) below). At about `fc/fs < 2.5·10⁻⁹` (N ≥ 2) the stored coefficients are no longer stable: `DSPW_E_UNSTABLE`. |
-| `fc → fs/2` | Mirror image: `1 − a₁ + a₂ ≈ 4/w²`. Also, `a₁ ≈ 1 − 2/w` carries w only to a relative accuracy of ≈ ε·w/2. So the realised cutoff is defined to about ε·w, and computing `w = tan(π fc/fs)` directly (error ≈ 3ε·w) costs nothing beyond that. | Same, with `w` replaced by `1/w`. About `1/2 − fc/fs < 3·10⁻⁹` (N ≥ 2) gives `DSPW_E_UNSTABLE`. |
+| `fc → fs/2` | Mirror image: `1 − a₁ + a₂ ≈ 4/w²`. Also, `a₁ ≈ 1 − 2/w` carries w only to a relative accuracy of ≈ ε·w/2, which moves the poles (covered by B(f)). `w` itself is computed as `1/tan(π(1/2 − fc/fs))` above `fs/4`: `tan(π fc/fs)` would be off by ≈ ε·w relative, because `π fc/fs` rounds near π/2. For the low-pass that error only affects the narrow stopband next to Nyquist. For the high-pass it scales the whole stopband (`|H| ∝ w^{−N}` there, §10): with the plain form the unit test measured up to 250× its bound (3.4·10⁻¹¹ dB at fc/fs = 0.49999, N = 1). | Same, with `w` replaced by `1/w`. About `1/2 − fc/fs < 3·10⁻⁹` (N ≥ 2) gives `DSPW_E_UNSTABLE`. |
 | First order (N = 1) | `a₁ = −(1−w)/(1+w)` stays representable down to `w ≈ ε`. | Stable to `fc/fs ≈ 2·10⁻¹⁷`. |
 | Clustered poles | Pole location error `ε/(2|Im p|)` (§6). | Poles are reported as realised. |
 
@@ -220,7 +222,10 @@ ill-conditioned one gets only the slack its conditioning implies.
   `r = f/fs` (the frequency requested), evaluated in 80-bit precision. The bound is
   `16ε·T/|P|` per polynomial, where T is the magnitude of the terms actually summed.
 * scipy (`reference_scipy.py`): the same structure, with the numerator term added,
-  because scipy evaluates both polynomials naively.
+  because scipy evaluates both polynomials naively. scipy computes `w = tan(π fc/fs)`
+  directly (see the table above), so the design comparison adds that cutoff error:
+  `2 ε (1 + x/(sin x cos x)) · |∂ ln|H| / ∂ ln w|` per edge, with `x = π fc/fs` and the
+  sensitivity taken from the ideal formula.
 
 The fraction of each bound actually used is printed by the tests and recorded in
 validation.md. Each bound was also checked by mutation: deliberate errors of
@@ -230,6 +235,155 @@ recursion are all detected.
 Not covered: single-precision or fixed-point realisations (coefficient
 quantisation, section scaling and ordering for limited headroom, limit
 cycles). These are on the roadmap and need their own analysis.
+
+## 10. High-pass
+
+The low-pass to high-pass transform `q → w²/q` is not needed explicitly. With the
+normalised prototype poles `s_k = e^{jθ_k}` the high-pass poles are `w / s_k = w · conj(s_k)`, and the set `{s_k}` is closed under conjugation, so **the
+high-pass has exactly the poles of the low-pass with the same w**. The N zeros move
+from `q = ∞` (`z = −1`) to `q = 0` (`z = +1`):
+
+    |H(e^{jω})|² = 1 / (1 + (w / tan(ω/2))^{2N})        (−3.0103 dB at fc exactly)
+
+Sections use the denominators of §4 unchanged and
+
+    H_k(z) = g (1 − 2z⁻¹ + z⁻²) / (1 + a₁ z⁻¹ + a₂ z⁻²),   g = 1/d
+    H₀(z)  = g (1 − z⁻¹) / (1 + a₁ z⁻¹),                   g = 1/(1 + w)      (odd N)
+
+because `1 − a₁ + a₂ = |1 + p|² = 4/d` (the same algebra as `1 + a₁ + a₂ = 4w²/d`) and
+`1 − a₁ = 2/(1 + w)`. Each section has **unity gain at Nyquist**. The numerator
+coefficients are exact multiples of `g`, so the zeros come out bit-exactly at `z = +1`.
+
+Phase: each numerator phasor of a second-order section is `−4g s²` (real, negative),
+so it contributes exactly π; the first-order section contributes `atan2(2gsc, −2gs²)`.
+The phase tends to `+N·90°` as `f → 0⁺` and to `0` at Nyquist. At `f = 0` exactly H is 0,
+the numerator phasor is `0 + 0j`, and the phase value returned there is not the limit.
+
+Limitations are those of the low-pass (same denominators, same stability thresholds).
+The stopband is now on the DC side, so the level there depends on w directly; see the
+`fc → fs/2` row of §9.
+
+## 11. Band-pass
+
+Edges prewarped separately, `w1 = tan(π f1/fs)`, `w2 = tan(π f2/fs)`, and
+
+    B = w2 − w1,   P0 = w1 w2,   w0 = √P0.
+
+The analog transform `q → (q² + P0) / (B q)` applied to the normalised prototype gives
+
+    |H(e^{jω})|² = 1 / (1 + x^{2N}),   x = (Ω² − P0) / (B Ω),   Ω = tan(ω/2).
+
+So `|H| = −3.0103 dB` exactly at f1 and f2 (x = ∓1), and `|H| = 1` with phase 0 at the
+digital centre `f0 = (fs/π) atan(w0)`. This is the geometric mean of the prewarped edges,
+not of f1 and f2. The filter has `2N` poles, N zeros at `z = +1` (from `q = 0`) and N at
+`z = −1` (from `q = ∞`).
+
+**Poles.** Each prototype pole `s_k` gives the two roots of `q² − B s_k q + P0 = 0`. With
+`a = B s_k` and `r = √(a² − 4 P0)` (complex square root, principal branch):
+
+* the root of larger modulus is `q1 = (a ± r)/2`, with the sign of `Re(conj(a) r)`, so the
+  two terms never cancel;
+* the other root comes from the product, `q2 = P0 / q1`.
+
+For `s_k` in the upper half-plane, q1 is in the upper half-plane and q2 in the lower. The
+two sections are `{q1, conj q1}` and `{conj q2, q2}`. `conj q2 = (P0/|q1|²) q1` has the
+angle of q1, so only one complex division is needed. For odd N the real pole `s = −1`
+gives `q² + B q + P0`, i.e. `S = −B`, `P = P0` in the formulas below. Those two poles are
+real when `B > 2 w0` and complex otherwise; the formulas hold in both cases.
+
+**Sections.** The bilinear map of `(q − q1)(q − q2)`, with sum S and product P, is
+
+    d = |1 − q|² = 1 − S + P,   a1 = −2 (1 − P)/d,   a2 = (1 + S + P)/d.
+
+For a conjugate pair, `1 − P = (1 − |q|)(1 + |q|)`, and d and `d a2` are sums of squares.
+For the odd section, `1 − P0 = (1 − w0)(1 + w0)`. None of these cancels.
+
+**Numerators.** The analog band-pass is `B^N q^N / ∏(q − q_i)`. Under the bilinear map
+`q = (1 − z⁻¹)/(1 + z⁻¹)`, each factor `B q / (q − q_i)(q − q_j)` of a section becomes
+
+    H_k(z) = g_k (1 − z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²),   g_k = B / d_k.
+
+The gains come from the analog poles. They are not recomputed from the stored a1, a2 at
+`ω0`: that normalisation was tried, and it turns the rounding of a1, a2 near `ω0`
+(relative to `|D_k(ω0)|`, small for narrow bands) into a gain error at every frequency.
+The unit test measured 1.4·10⁴ times the bound with it. Individual sections are not unity
+gain at f0, only the cascade is. Numerators are exact multiples of g, so the zeros are
+bit-exactly at ±1.
+
+**Phase.** Near DC each `(1 − z⁻²)` contributes `+π/2`, so the phase runs from `+N·90°`
+(f → 0⁺) through 0 at f0 to `−N·90°` (f → fs/2⁻). Every numerator phasor is
+`2g sin ω · (sin ω + j cos ω)`, continuous on (0, fs/2), so the per-section sum stays
+continuous as in §5. At exactly f = 0 or fs/2 the response is 0 and the phase value
+returned there is not the limit.
+
+**Limitations.**
+
+| Condition | Effect |
+|---|---|
+| Narrow band, `B ≪ w0` | The poles lie at a distance ∝ B from the unit circle, and the stored a1, a2 carry them only to ≈ ε relative. Measured at `f1 = fs/4`: `f2 − f1` of 1 ulp works for N = 1 and gives `DSPW_E_UNSTABLE` for N = 16; `f2/f1 − 1 = 4·10⁻¹²` works for N = 16. |
+| Edge rounding | w1 and w2 are each known to ≈ 4ε relative, and x moves by ≈ `4ε (2 P0/(B Ω) + |x| (w1 + w2)/B)`. For narrow bands the passband shape is ill-conditioned in the edges by a factor of about `w0/B`. This is a property of the specification, not of the algorithm, and the unit bound carries it explicitly. |
+| Edges near DC or Nyquist | As for LP/HP, the poles near z = ±1 round onto the circle. Measured: `f1/fs = 10⁻¹²` works for N = 1 and is unstable for N = 16; `f1/fs = 10⁻¹⁵` is unstable even for N = 1; `f2 = fs/2 − 1 ulp` works for N = 1 and is unstable for N = 16. |
+| Order | `2N ≤ 32`, so `N ≤ 16`. |
+
+**Tests.** The unit bound is that of §9, plus the edge term above. The scipy comparison
+evaluates each side's bound on its own sections. scipy pairs the zeros as `(1, 2, 1)` and
+`(1, −2, 1)`, and evaluating those naively cancels near Nyquist and DC; our `(1, 0, −1)`
+does not. With our sections in both terms, a correct scipy result exceeded the bound by 5×
+near Nyquist.
+
+## 12. Band-stop
+
+The transform `q → B q / (q² + P0)` (same B, P0, w0 as §11) gives
+
+    |H(e^{jω})|² = 1 / (1 + x^{−2N}) = x^{2N} / (1 + x^{2N}),   x as in §11.
+
+So `|H| = −3.0103 dB` at f1 and f2, `|H| = 1` at DC and at Nyquist, and `H = 0` at f0.
+**The poles are those of the band-pass** (the same quadratic `q² − B s_k q + P0` appears,
+because `1/s_k = conj(s_k)` and the set of prototype poles is closed under conjugation).
+The 2N zeros are the N-fold pair `q = ±j w0`, i.e. `z = e^{±jω0}` on the unit circle.
+
+**Numerators.** The bilinear map of `q² + P0` is `(1 + P0)(1 − 2 c0 z⁻¹ + z⁻²)` with
+
+    c0 = cos ω0 = (1 − P0)/(1 + P0) = (1 − w0)(1 + w0)/(1 + P0)      (no cancellation).
+
+A section with analog poles of product `P` (`|q|²` for a pair, `P0` for the odd section)
+has DC gain `P0/P`. The numerator is normalised to unity DC gain per section:
+
+    H_k(z) = g_k (1 − 2 c0 z⁻¹ + z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²),   g_k = P (1 + P0) / (d_k P0).
+
+The cascade of the two sections from one prototype pole has `|q1|² |q2|² = P0²`. The
+product of all sections is therefore the same as with `g_k = (1 + P0)/d_k` everywhere.
+Per-section unity gain keeps each section's internal states at the signal's scale, and
+`test_dsp.c` checks it.
+
+`b0 = b2` exactly, so the zeros of each section have product exactly 1 and lie on the
+unit circle to the root formula's rounding (≤ 4ε). Their angle carries the rounding of
+c0, ≈ 16ε / sin ω0. At the computed f0 each `|N_k|` is of the order of ε times its
+coefficients rather than 0. Measured: −283 dB for N = 1, and below the −400 dB reporting
+floor for N ≥ 4, because the N sections multiply. Frequencies within ≈ ε/sin ω0 of f0
+are not resolved.
+
+**Phase.** The numerator phasor of each section is real (`Im = 2(b0 − b2) s c = 0` in the
+evaluator of §5), positive below f0 and negative above. Each section therefore jumps by
+`+π` at f0, and the cascade by `+Nπ`. This is the true phase of a filter with zeros on the
+unit circle; the analog prototype has the same jump. Elsewhere the phase is continuous:
+it runs from 0 at DC to `−N·90°` just below f0 and from `+N·90°` just above f0 to 0 at
+Nyquist.
+
+**Limitations.** Those of §11 for the poles. The numerator is not an exact multiple of
+g, so the unit bound adds `2 GAMMA (|b0| + |b1| + |b2|) / |N_k|` per section. This covers
+the rounding of b1 and the cancellation of the half-angle evaluation next to the notch.
+The edge term becomes `N dx / (|x| (1 + x^{2N}))`, the sensitivity of `ln|H|` to x,
+which grows without bound at f0, where the specification itself defines a zero.
+
+**scipy.** `lp2bs_zpk` (and `lp2bp_zpk`) computes the smaller root of
+`q² − a q + w0²` as `a − √(a² − w0²)`. This cancels when `B > 2 w0`, a band that is wide
+in the prewarped domain, such as `f = 23000…23999 Hz` at 48 kHz, where `B/2w0 ≈ 16`.
+Measured against the ideal in 80-bit arithmetic at that case (N = 6), our `|H|` is off by
+`2·10⁻¹⁶` and scipy's by `1.1·10⁻¹³`. The comparison adds `2 N ε max(1, (B/2w0)²)` for
+it. scipy's double-precision `sosfilt` on its own sections also adds up to `3·10⁻¹¹` to
+the impulse response there, so the design comparison in the time domain filters scipy's
+sections in long double.
 
 ## References
 

@@ -4,7 +4,8 @@ Results actually observed on the development machine. Anything not run is
 marked **not run**.
 
 Environment: Linux Mint 27 (x86_64), GCC 15.2.0, Clang 21.1.8, CMake 4.2.3,
-Ninja 1.13.2, Qt 6.10.2, Python 3.14.4, numpy 2.3.5, scipy 1.16.3. Date: 2026-12-30.
+Ninja 1.13.2, Qt 6.10.2, Python 3.14.4, numpy 2.3.5, scipy 1.16.3. Date: 2026-12-30;
+builds, tests and the 0.2.0 section below rerun on 2027-01-01.
 
 ## Builds
 
@@ -19,6 +20,88 @@ The engine is compiled with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wdo
 The full C++ build with Clang was not run: this machine's `clang++` cannot find a
 matching `libstdc++` development package.
 
+## Version 0.2.0: high-pass, band-pass, band-stop
+
+Equations and limits: math.md §10 (HP), §11 (BP), §12 (BS). All counts below are from
+the release build; debug, asan and the Clang engine-only build give the same results.
+
+**Unit tests (`dsp_unit`).**
+
+* Invalid arguments for BP and BS: f1 ∈ {0, −1, NaN}, f1 = f2, f1 > f2, f2 ∈ {fs/2, > fs/2,
+  NaN, ∞}, N ∈ {0, −1, 17, 1000}, bad fs and NULL return the documented codes.
+* Designs checked as in 0.1.0 (ideal response within B(f) on 4099 frequencies with both
+  edges and f0, monotonicity, numerator structure, zeros, pole residuals):
+  * HP: 320 designs (N = 1…32 × the 10 LP cutoffs), up to **56%** of B(f) used;
+  * BP and BS: 160 each (N = 1…16 × 10 bands: ordinary, 1 % and 10⁻⁴ relative width,
+    fs/4 ± 10⁻⁵, near DC, wide, touching Nyquist), up to **33%** (BP) and **12%** (BS).
+* Zeros: HP N at exactly +1; BP N at exactly +1 and N at exactly −1; BS on the unit circle
+  within 4ε at angle ±ω0 within ε(16/sin ω0 + 4ω0 + 4); each BS section has DC gain 1.
+* Phase limits, N = 1…32 (HP) and 1…16 (band), f1/fs ∈ {10⁻³, 0.1, 0.4}: HP +N·90° → 0,
+  BP +N·90° → −N·90°, BS 0 → 0 with a single jump of +N·180° at f0 (every other step
+  < 90°); grid independence for HP, BP and BS.
+* Evaluator vs `long double` now includes 4 bands × N ∈ {1, 6, 11, 16} × 9 probes, both
+  types. The evaluator bound gained a term for the inexact first addition of the
+  half-angle form (wide band-pass sections with a1 ≈ 0); up to **26%** used.
+* Time domain: Σh = H(1) and s[∞] = H(1) for HP (0, N = 5 and 6), BP (0, N = 3 and 4)
+  and BS (1, N = 3 and 4).
+* 64 extreme band designs (N = 1 and 16): all return OK with finite coefficients and
+  max|p| < 1, or `DSPW_E_UNSTABLE`.
+
+**scipy (`dsp_reference_scipy`).** 72 designs: the 21 LP cases, the same 21 as HP, and
+15 bands each for BP and BS (f1…f2 = 1–2 kHz for N = 1…8, 10–12 Hz, 100 Hz–20 kHz,
+23–23.999 kHz and 11.9–12.1 kHz at 48 kHz, 0.01–0.0101 and 0.2–0.3 (N = 16) at fs = 1,
+0.1–0.3 GHz at 2 GHz). All pass. Largest fraction of each bound:
+
+| Check | LP | HP | BP | BS |
+|---|---|---|---|---|
+| poles | 6.5·10⁻² | 6.5·10⁻² | 7.8·10⁻² | 7.8·10⁻² |
+| zeros | exact | exact | exact | 2.6·10⁻² |
+| H design | 1.5·10⁻¹ | 1.6·10⁻¹ | 1.3·10⁻¹ | 1.5·10⁻¹ |
+| H arith | 3.1·10⁻¹ | 2.0·10⁻¹ | 3.1·10⁻¹ | 1.2·10⁻¹ |
+| dB | 8.7·10⁻² | 5.0·10⁻² | 1.1·10⁻¹ | 1.5·10⁻¹ |
+| phase | 4.5·10⁻² | 6.2·10⁻² | 5.2·10⁻² | 4.1·10⁻² |
+| h design | 8.5·10⁻³ | 4.1·10⁻³ | 7.9·10⁻³ | 4.4·10⁻² |
+
+Three changes to the reference test were needed. Each was diagnosed against an 80-bit
+evaluation of the ideal response before it was accepted:
+
+1. scipy computes `tan(π fc/fs)` directly, which is off by ≈ ε·w near Nyquist. The HP
+   case fc = 23.9 kHz at 48 kHz exceeded the design bound by 1.4×. The bound now adds
+   that cutoff error times the ideal's sensitivity.
+2. scipy pairs the band-pass zeros as (1, 2, 1)/(1, −2, 1), which cancel when evaluated
+   near Nyquist. BP 1–2 kHz, N = 2 exceeded the bound by 5×: at 23988 Hz scipy is off
+   from the ideal by 4.9·10⁻¹¹ relative and ours by 3·10⁻¹⁵. Each side's bound now uses
+   its own sections.
+3. For BS 23–23.999 kHz, N = 6, scipy's `lp2bs_zpk` loses ≈ ε(B/2w0)² ≈ 250ε in the smaller
+   analog roots (ours: 2·10⁻¹⁶ from the ideal, scipy: 1.1·10⁻¹³). Its double-precision
+   `sosfilt` also adds 3·10⁻¹¹ to the impulse response. The bound adds a term for the
+   first, and scipy's design is filtered in long double for the time-domain comparison.
+
+**Mutations (0.2.0).** 100-ulp perturbations (× (1 + 2·10⁻¹⁴)) of every band design
+quantity are caught; 1–2 ulp perturbations are inside the rounding-level bounds by
+design.
+
+| Mutation | `dsp_unit` | `dsp_reference_scipy` |
+|---|---|---|
+| HP: plain `tan(π fc/fs)` instead of the complement form | 435 | 0 (scipy uses plain tan) |
+| HP: g × (1 + 10⁻¹³) | 225 | 36 |
+| BP: root of larger modulus chosen with a fixed sign | 32 | 2 |
+| BP: g | 114 | 2 |
+| BP: 1 − P of the odd section | 31 | 9 |
+| BP: P0 = w1 w2 | 138 | 7 |
+| BP: Re q2 | 8 | 0 |
+| BS: c0 | 2968 | 37 |
+| BS: g | 138 | 26 |
+| BS: per-section gain P/P0 dropped (cascade unchanged) | 1280 (DC gain check) | 0 |
+
+**GUI.** `gui_smoke` now drives 17 designs, adding HP (also near Nyquist), BP, BS, a
+1 Hz band (N = 16), a 100 Hz–23 kHz band-stop, a band prototype order clamped from 32 to
+16, and f1 > f2 (reported as an error). The grid excludes DC and Nyquist: it used to
+start at f = 0, where the HP/BP phase is that of an exact zero and drew a spike. A 1 Hz
+band gets ≥ 500 grid points. Screenshots `gui_highpass.png`, `gui_bandpass.png` and
+`gui_bandstop.png` were inspected. **Not done:** interactive use of the type selector
+by a person.
+
 ## Engine unit tests (`dsp_unit`)
 
 Tolerances are per-design, per-frequency first-order error bounds (math.md §9,
@@ -28,7 +111,8 @@ Tolerances are per-design, per-frequency first-order error bounds (math.md §9,
   N ∈ {0, −1, 33, 1000} all return the documented status codes.
 * 320 designs (N = 1…32 × fc/fs ∈ {10⁻⁴, 10⁻³, 0.01, 0.1, 0.25, 0.4, 0.49, 0.499, 0.4999, 0.49999}):
   * the realised magnitude matches the ideal prewarped Butterworth at 4097 frequencies,
-    including DC and fc, within B(f). Up to **62%** of B(f) is used;
+    including DC and fc, within B(f). Up to **62%** of B(f) was used in 0.1.0, **43%** since
+    the complement-form tan of 0.2.0 (math.md §9);
   * the magnitude is monotonic within B(f);
   * N poles lie strictly inside the unit circle, each with polynomial residual ≤ 8ε·scale;
   * N zeros are bit-exactly at −1.
@@ -123,7 +207,8 @@ to DC or to Nyquist are rejected as `DSPW_E_UNSTABLE`.
 
 ## GUI
 
-* `gui_smoke` (offscreen) drives the real `MainWindow` through 8 designs (near Nyquist,
+* `gui_smoke` (offscreen) drives the real `MainWindow` through 8 low-pass designs (17 in
+  total since 0.2.0, see above) (near Nyquist,
   N = 32, an unstable realisation, fc above Nyquist clamped by the spin box, and max|p| = 1 − 6·10⁻¹²).
   It checks the summary text, bounds the render time of each frame (< 1.5 s; the slowest
   observed is 0.42 s under ASan), checks that a plot of subnormal data draws, and checks

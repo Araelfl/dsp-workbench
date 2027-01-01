@@ -5,16 +5,18 @@
 An interactive bench for designing and analysing digital filters, aimed at
 students and engineers working in digital signal processing.
 
-Version 0.1.0 designs **Butterworth low-pass** filters by the bilinear transform
-with prewarping, realises them as second-order sections (SOS) and shows:
+Version 0.2.0 designs **Butterworth low-pass, high-pass, band-pass and band-stop**
+filters by the bilinear transform with prewarping (band filters: both edges), realises
+them as second-order sections (SOS) and shows:
 
 * magnitude response (dB) and unwrapped phase response (degrees),
 * pole-zero map in the z-plane with the unit circle,
 * impulse and step responses,
-* stability status, max |p|, gain at DC and at fc,
+* prototype order N and final order (2N for band filters),
+* stability status, max |p|, gain at the passband reference and at the edges,
 * the SOS coefficients with 17 significant digits (exact double round-trip).
 
-Plots update as soon as sampling frequency, cutoff or order change.
+Plots update as soon as filter type, sampling frequency, edges or order change.
 
 The numerical core is a dependency-free **C17 library** (`dsp/`) that does no
 dynamic allocation, so it can be reused in other programs and on embedded targets.
@@ -48,6 +50,8 @@ Details: [docs/building.md](docs/building.md).
 
 dspw_filter f;
 dspw_status s = dspw_butter_lowpass(&f, 48000.0, 1000.0, 4);
+/* also: dspw_butter_highpass(&f, fs, fc, N),
+ *       dspw_butter_bandpass(&f, fs, f1, f2, N), dspw_butter_bandstop(&f, fs, f1, f2, N) */
 if (s != DSPW_OK)
     fprintf(stderr, "%s\n", dspw_status_string(s));
 
@@ -69,10 +73,11 @@ dspw_process(&f, &st, in, out, n);   /* in-place allowed */
 ## Accuracy
 
 The design is checked against closed-form Butterworth properties for every order
-from 1 to 32 (`tests/test_dsp.c`), and against `scipy.signal` as an independent
+(1 to 32; band prototypes 1 to 16) and filter type (`tests/test_dsp.c`), and against `scipy.signal` as an independent
 reference (`tests/reference_scipy.py`). Python and scipy are used only by the tests.
 Designs whose coefficients cannot be represented stably in double precision
-(cutoff within about 3·10⁻⁹·fs of DC or Nyquist) are rejected with
+(for example a cutoff within about 3·10⁻⁹·fs of DC or Nyquist, or a band a few ulp
+wide) are rejected with
 `DSPW_E_UNSTABLE`, not silently returned. See [docs/math.md §9](docs/math.md#9-numerical-limitations).
 
 ## Contributing

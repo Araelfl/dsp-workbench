@@ -1,9 +1,8 @@
 # Roadmap
 
-Ordered roughly by value. Nothing here is implemented in 0.1.0.
+Ordered roughly by value. Nothing here is implemented in 0.2.0.
 
 ## Design
-- High-pass, band-pass, band-stop (Butterworth): low-pass→X transforms in the s-domain before the bilinear map.
 - Chebyshev I/II and elliptic families.
 - Order estimation from a specification (passband ripple, stopband attenuation, edges).
 - FIR design (windowed, Parks–McClellan).
@@ -23,7 +22,6 @@ Ordered roughly by value. Nothing here is implemented in 0.1.0.
 - Simulation of test signals (sines, chirps, noise, WAV input) through the filter, with spectrum view.
 
 ## Project
-- CI (GitHub Actions or similar): Debug/Release/ASan on GCC and Clang, scipy reference.
 - Packaging: AppImage / Flatpak, `.desktop` file.
 - Windows and macOS builds (the engine is already portable C17).
 - Saving and loading designs.
