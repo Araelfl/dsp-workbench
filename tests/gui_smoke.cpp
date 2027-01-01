@@ -39,6 +39,8 @@ int main(int argc, char **argv)
         const char *png;    // screenshot name or nullptr
         int type = DSPW_LOWPASS;
         double f2 = 0.0;
+        int family = DSPW_BUTTERWORTH;
+        double r = 0.0; // Rp or Rs [dB]
     };
     const Case cases[] = {
         { 48000, 1000, 4, "status    STABLE", "gui_default.png" },
@@ -60,10 +62,23 @@ int main(int argc, char **argv)
         { 48000, 1000, 32, "N = 16 prototype, 32 final", nullptr, DSPW_BANDPASS, 2000 }, // N clamped
         { 48000, 2000, 4, "ERROR", nullptr, DSPW_BANDPASS, 1000 },              // f1 > f2
         { 48000, 23999.999, 8, "status    STABLE", nullptr, DSPW_HIGHPASS },
+        { 48000, 1000, 4, "family    Butterworth", nullptr },
+        // Chebyshev: the edge probes read -Rp (type I) and -Rs (type II), not -3.01 dB.
+        { 48000, 1000, 5, "|H(fc)|   -1.000000000 dB", "gui_cheby1.png", DSPW_LOWPASS, 0, DSPW_CHEBY1, 1.0 },
+        { 48000, 1000, 4, "|H(0)|    -1.000000000 dB", nullptr, DSPW_LOWPASS, 0, DSPW_CHEBY1, 1.0 }, // even N
+        { 48000, 1000, 5, "|H(fc)|   -40.000000000 dB", "gui_cheby2.png", DSPW_LOWPASS, 0, DSPW_CHEBY2, 40.0 },
+        { 48000, 1000, 4, "|H(f1)|   -0.500000000 dB", "gui_cheby1_bandpass.png", DSPW_BANDPASS, 2000,
+          DSPW_CHEBY1, 0.5 },
+        { 48000, 1000, 4, "|H(f2)|   -60.000000000 dB", "gui_cheby2_bandstop.png", DSPW_BANDSTOP, 2000,
+          DSPW_CHEBY2, 60.0 },
+        { 48000, 1000, 4, "Rs        80 dB", nullptr, DSPW_HIGHPASS, 0, DSPW_CHEBY2, 80.0 },
+        { 48000, 23999.999, 8, "status    STABLE", nullptr, DSPW_HIGHPASS, 0, DSPW_CHEBY1, 3.0 },
+        { 48000, 1000, 16, "status    STABLE", nullptr, DSPW_BANDPASS, 1001, DSPW_CHEBY2, 40.0 }, // narrow
+        { 48000, 1000, 4, "family    Butterworth", nullptr }, // back to Butterworth
     };
     char msg[256];
     for (const Case &c : cases) {
-        w.setParameters(c.fs, c.fc, c.order, c.type, c.f2);
+        w.setParameters(c.fs, c.fc, c.order, c.type, c.f2, c.family, c.r);
         app.processEvents(); // let the layout resize the summary label, as the event loop would
         // Regression (validation.md, issue 4): wide-pen polylines took seconds per frame
         // on dense ringing traces. Render synchronously and bound the time.
@@ -72,8 +87,8 @@ int main(int argc, char **argv)
         const QPixmap shot = w.grab();
         const qint64 ms = t.elapsed();
         const bool ok = w.summaryText().contains(QString::fromLatin1(c.expect));
-        std::snprintf(msg, sizeof msg, "type %d fs=%g fc=%g f2=%g N=%d: summary has \"%s\"", c.type,
-                      c.fs, c.fc, c.f2, c.order, c.expect);
+        std::snprintf(msg, sizeof msg, "family %d type %d fs=%g fc=%g f2=%g N=%d r=%g: summary has \"%s\"",
+                      c.family, c.type, c.fs, c.fc, c.f2, c.order, c.r, c.expect);
         check(ok, msg);
         if (!ok)
             std::printf("%s\n", qPrintable(w.summaryText()));
