@@ -32,8 +32,8 @@ typedef struct {
     int n;
 } spec;
 
-static const char *type_name[] = { "LP", "HP", "BP" };
-#define LAST_TYPE DSPW_BANDPASS
+static const char *type_name[] = { "LP", "HP", "BP", "BS" };
+#define LAST_TYPE DSPW_BANDSTOP
 
 static dspw_status design(dspw_filter *f, const spec *s)
 {
@@ -41,6 +41,7 @@ static dspw_status design(dspw_filter *f, const spec *s)
     case DSPW_LOWPASS: return dspw_butter_lowpass(f, s->fs, s->f1, s->n);
     case DSPW_HIGHPASS: return dspw_butter_highpass(f, s->fs, s->f1, s->n);
     case DSPW_BANDPASS: return dspw_butter_bandpass(f, s->fs, s->f1, s->f2, s->n);
+    case DSPW_BANDSTOP: return dspw_butter_bandstop(f, s->fs, s->f1, s->f2, s->n);
     }
     return DSPW_E_NULL;
 }
@@ -69,16 +70,21 @@ static void test_invalid_arguments(void)
     const double bad_band[][2] = { { 0.0, 1000.0 }, { -1.0, 1000.0 }, { 1000.0, 1000.0 },
                                    { 2000.0, 1000.0 }, { 1000.0, 24000.0 }, { 1000.0, 30000.0 },
                                    { NAN, 1000.0 }, { 1000.0, NAN }, { 1000.0, INFINITY } };
-    CHECK(dspw_butter_bandpass(NULL, 48000, 1000, 2000, 4) == DSPW_E_NULL, "BP null");
-    for (size_t i = 0; i < sizeof bad_fs / sizeof *bad_fs; ++i)
-        CHECK(dspw_butter_bandpass(&f, bad_fs[i], 0.1, 0.2, 4) == DSPW_E_FS, "BP fs=%g", bad_fs[i]);
-    for (size_t i = 0; i < sizeof bad_band / sizeof *bad_band; ++i)
-        CHECK(dspw_butter_bandpass(&f, 48000, bad_band[i][0], bad_band[i][1], 4) == DSPW_E_FC,
-              "BP f1=%g f2=%g", bad_band[i][0], bad_band[i][1]);
     const int bad_nb[] = { 0, -1, DSPW_MAX_ORDER / 2 + 1, 1000 };
-    for (size_t i = 0; i < sizeof bad_nb / sizeof *bad_nb; ++i)
-        CHECK(dspw_butter_bandpass(&f, 48000, 1000, 2000, bad_nb[i]) == DSPW_E_ORDER, "BP N=%d",
-              bad_nb[i]);
+    for (int t = DSPW_BANDPASS; t <= LAST_TYPE; ++t) {
+        const char *T = type_name[t];
+        CHECK(design(NULL, &(spec){ (dspw_type)t, 48000, 1000, 2000, 4 }) == DSPW_E_NULL, "%s null", T);
+        for (size_t i = 0; i < sizeof bad_fs / sizeof *bad_fs; ++i)
+            CHECK(design(&f, &(spec){ (dspw_type)t, bad_fs[i], 0.1, 0.2, 4 }) == DSPW_E_FS,
+                  "%s fs=%g", T, bad_fs[i]);
+        for (size_t i = 0; i < sizeof bad_band / sizeof *bad_band; ++i)
+            CHECK(design(&f, &(spec){ (dspw_type)t, 48000, bad_band[i][0], bad_band[i][1], 4 }) ==
+                      DSPW_E_FC,
+                  "%s f1=%g f2=%g", T, bad_band[i][0], bad_band[i][1]);
+        for (size_t i = 0; i < sizeof bad_nb / sizeof *bad_nb; ++i)
+            CHECK(design(&f, &(spec){ (dspw_type)t, 48000, 1000, 2000, bad_nb[i] }) == DSPW_E_ORDER,
+                  "%s N=%d", T, bad_nb[i]);
+    }
     for (int s = DSPW_OK; s <= DSPW_E_UNSTABLE; ++s)
         CHECK(dspw_status_string((dspw_status)s) != NULL, "status %d", s);
 }
@@ -103,7 +109,8 @@ static ld tan_pi(double r) { return r > 0.25 ? 1.0L / tanl(PIL * (0.5L - r)) : t
 
 /* The ideal prewarped Butterworth of every type is |H|^2 = 1 / (1 + u^{2N}) with
  * Omega = tan(pi f/fs), w = tan(pi fc/fs) and  LP: u = Omega / w,  HP: u = w / Omega,
- * BP: u = (Omega^2 - w1 w2) / ((w2 - w1) Omega)  (docs/math.md, sections 3, 10, 11). Evaluated in long double, independently of the engine,
+ * BP: u = x = (Omega^2 - w1 w2) / ((w2 - w1) Omega),  BS: u = 1/x
+ * (docs/math.md, sections 3, 10, 11, 12). Evaluated in long double, independently of the engine,
  * from the same double ratios f/fs and fc/fs the engine sees. */
 static ld ideal_u(const spec *s, double fr)
 {
@@ -113,6 +120,7 @@ static ld ideal_u(const spec *s, double fr)
     case DSPW_LOWPASS: return om / w1;
     case DSPW_HIGHPASS: return w1 / om;
     case DSPW_BANDPASS: return (om - w0) * (om + w0) / ((w2 - w1) * om);
+    case DSPW_BANDSTOP: return (w2 - w1) * om / ((om - w0) * (om + w0));
     }
     return NAN;
 }
@@ -141,7 +149,9 @@ static double den_abs(const dspw_biquad *b, double om)
  * of g (checked in check_design), so they add nothing beyond GAMMA. Band filters add the
  * rounding of the edges w1, w2 (~4 eps relative each): the ideal's sensitivity to them,
  * N u^{2N-1} / (1 + u^{2N}) |du|, grows like w / (w2 - w1) for narrow bands
- * (docs/math.md, section 11). */
+ * (docs/math.md, section 11). The band-stop numerator (1, -2 c0, 1) is not an exact
+ * multiple of g: its rounding, and the cancellation of its half-angle evaluation near the
+ * notch, move |N_k| by < 2 GAMMA (|b0| + |b1| + |b2|) (section 12). */
 static double realised_bound_db(const dspw_filter *f, const spec *s, double fr)
 {
     const double om = 2.0 * PI * fr / f->fs;
@@ -149,14 +159,22 @@ static double realised_bound_db(const dspw_filter *f, const spec *s, double fr)
     for (int k = 0; k < f->n_sections; ++k) {
         const dspw_biquad *b = &f->sos[k];
         rel += GAMMA + GAMMA * (fabs(b->a1) + fabs(b->a2)) / fmax(den_abs(b, om), DBL_EPSILON);
+        if (s->type == DSPW_BANDSTOP) {
+            const double nr = b->b0 + b->b1 * cos(om) + b->b2 * cos(2.0 * om);
+            const double ni = b->b1 * sin(om) + b->b2 * sin(2.0 * om);
+            rel += 2.0 * GAMMA * (fabs(b->b0) + fabs(b->b1) + fabs(b->b2)) /
+                   fmax(hypot(nr, ni), DBL_MIN);
+        }
     }
-    if (s->type == DSPW_BANDPASS) {
+    if (s->type >= DSPW_BANDPASS) {
+        /* d ln|H| = -N x^{2N-1} / (1 + x^{2N}) dx (BP), N / (x (1 + x^{2N})) dx (BS) */
         const double w1 = (double)tan_pi(s->f1 / s->fs), w2 = (double)tan_pi(s->f2 / s->fs);
         const double omg = (double)tan_pi(fr / s->fs), bw = w2 - w1;
-        const double u = fabs((double)ideal_u(s, fr));
-        const double du = 4.0 * DBL_EPSILON * (2.0 * w1 * w2 / (bw * omg) + u * (w1 + w2) / bw);
-        if (isfinite(du) && u > 0.0)
-            rel += s->n * du * exp((2 * s->n - 1) * log(u) - log1p(exp(2 * s->n * log(u))));
+        const double x = fabs((double)(s->type == DSPW_BANDPASS ? ideal_u(s, fr) : 1.0L / ideal_u(s, fr)));
+        const double dx = 4.0 * DBL_EPSILON * (2.0 * w1 * w2 / (bw * omg) + x * (w1 + w2) / bw);
+        const double lx = log(x), l1 = log1p(exp(2 * s->n * lx));
+        if (isfinite(dx) && x > 0.0)
+            rel += s->n * dx * exp(s->type == DSPW_BANDPASS ? (2 * s->n - 1) * lx - l1 : -lx - l1);
     }
     return DB_PER_REL * rel + 1e-13; /* + rounding of the dB values themselves */
 }
@@ -170,9 +188,10 @@ static double band_centre(const spec *s)
 /* Expected sign of d|H|/df on the segment (fa, fb), or 0 if it is not determined there. */
 static int direction(const spec *s, double fa, double fb)
 {
-    if (s->type == DSPW_BANDPASS) {
+    if (s->type >= DSPW_BANDPASS) {
         const double f0 = band_centre(s);
-        return fb <= f0 ? +1 : fa >= f0 ? -1 : 0;
+        const int sgn = s->type == DSPW_BANDPASS ? +1 : -1;
+        return fb <= f0 ? sgn : fa >= f0 ? -sgn : 0;
     }
     return s->type == DSPW_LOWPASS ? -1 : +1;
 }
@@ -188,7 +207,7 @@ static void check_design(const spec *s)
     if (st != DSPW_OK)
         return;
     const int order = f.order;
-    const int band = s->type == DSPW_BANDPASS;
+    const int band = s->type >= DSPW_BANDPASS, bs = s->type == DSPW_BANDSTOP;
     CHECK(f.type == s->type && f.proto_order == s->n && order == (band ? 2 : 1) * s->n &&
               f.fc == s->f1 && f.fc2 == (band ? s->f2 : 0.0),
           "%s order/edge fields", T);
@@ -228,12 +247,24 @@ static void check_design(const spec *s)
     CHECK(mono, "%s fs=%g f1=%g N=%d: magnitude not monotonic", T, s->fs, s->f1, s->n);
 
     /* Band-pass: phase 0 at the centre (the prototype's DC), within the same bound (rad). */
-    CHECK(!band || fabs(ph[NGRID + 2]) <= bound[NGRID + 2] / DB_PER_REL,
+    CHECK(s->type != DSPW_BANDPASS || fabs(ph[NGRID + 2]) <= bound[NGRID + 2] / DB_PER_REL,
           "%s f1=%g f2=%g N=%d: phase at f0 = %.3g rad", T, s->f1, s->f2, s->n, ph[NGRID + 2]);
 
     /* Numerators are exact multiples of g: LP (1, 2, 1), HP (1, -2, 1), BP (1, 0, -1);
-     * first order (1, +-1). */
-    for (int k = 0; k < f.n_sections; ++k) {
+     * first order (1, +-1). BS: (1, -2 c0, 1) with c0 = cos om0, b0 == b2 exactly. */
+    const double om0 = 2.0 * PI * band_centre(s) / s->fs;
+    for (int k = 0; bs && k < f.n_sections; ++k) {
+        const dspw_biquad *q = &f.sos[k];
+        CHECK(q->b0 > 0.0 && q->b2 == q->b0 && fabs(q->b1 / q->b0 + 2.0 * cos(om0)) <= 16.0 * DBL_EPSILON,
+              "%s N=%d section %d numerator (%g, %.17g, %g), c0 %.17g", T, s->n, k, q->b0, q->b1,
+              q->b2, cos(om0));
+        /* each section has unity gain at DC (keeps the internal states scaled) */
+        const double dc = (q->b0 + q->b1 + q->b2) / (1.0 + q->a1 + q->a2);
+        const double t = (q->b0 + fabs(q->b1) + q->b2) / fabs(q->b0 + q->b1 + q->b2) +
+                         (1.0 + fabs(q->a1) + fabs(q->a2)) / fabs(1.0 + q->a1 + q->a2);
+        CHECK(fabs(dc - 1.0) <= 2.0 * GAMMA * t, "%s N=%d section %d: DC gain %.17g", T, s->n, k, dc);
+    }
+    for (int k = 0; !bs && k < f.n_sections; ++k) {
         const dspw_biquad *q = &f.sos[k];
         const int first = q->a2 == 0.0 && !band;
         const double b1 = band ? 0.0 : (s->type == DSPW_HIGHPASS ? -1.0 : 1.0) * (first ? 1.0 : 2.0);
@@ -253,9 +284,17 @@ static void check_design(const spec *s)
         at_p1 += z[i].re == 1.0 && z[i].im == 0.0;
         at_m1 += z[i].re == -1.0 && z[i].im == 0.0;
     }
-    const int want_p1 = s->type == DSPW_LOWPASS ? 0 : s->n, want_m1 = order - want_p1;
+    const int want_p1 = s->type == DSPW_LOWPASS || bs ? 0 : s->n, want_m1 = bs ? 0 : order - want_p1;
     CHECK(at_p1 == want_p1 && at_m1 == want_m1, "%s N=%d: %d zeros at +1, %d at -1", T, s->n,
           at_p1, at_m1);
+    /* BS: every zero on the unit circle at angle +-om0. cos of the angle is b1/(-2 b0), known
+     * to 16 eps (checked above), so the angle to 16 eps / sin om0, plus the root formula's
+     * own rounding (a few eps) and om0's (via long double tan_pi, ~1 eps). */
+    for (int i = 0; bs && i < order; ++i)
+        CHECK(fabs(hypot(z[i].re, z[i].im) - 1.0) <= 4.0 * DBL_EPSILON &&
+                  fabs(fabs(atan2(z[i].im, z[i].re)) - om0) <=
+                      DBL_EPSILON * (16.0 / sin(om0) + 4.0 * om0 + 4.0),
+              "%s N=%d: zero %d = %.17g%+.17gj, om0 %.17g", T, s->n, i, z[i].re, z[i].im, om0);
     /* Each pole is a root of its section's denominator: a backward-stable root has
      * residual |p^2 + a1 p + a2| <= c eps (|p|^2 + |a1||p| + |a2|). Poles come out in
      * section order, two per biquad (one for the first-order section). */
@@ -425,8 +464,8 @@ static int cmp_double(const void *a, const void *b)
 }
 
 /* Phase limits of the analog prototype, which the bilinear map sends to DC and fs/2:
- * LP 0 -> -N pi/2, HP +N pi/2 -> 0, BP +N pi/2 -> -N pi/2 (each zero at z = +1 adds
- * +pi/2 near DC; N is the prototype order).
+ * LP 0 -> -N pi/2, HP +N pi/2 -> 0, BP +N pi/2 -> -N pi/2, BS 0 -> 0 (each zero at z = +1
+ * adds +pi/2 near DC; N is the prototype order).
  * The phase must reach them for every order, with no step of pi/2 or more on a linear +
  * logarithmic grid (it is continuous on (0, fs/2), docs/math.md section 5). */
 static void test_phase_limit(void)
@@ -434,7 +473,7 @@ static void test_phase_limit(void)
     enum { M = 4096 };
     static double fr[2 * M], ph[2 * M];
     const double ratios[] = { 1e-3, 0.1, 0.4 };
-    for (int t = DSPW_LOWPASS; t <= DSPW_BANDPASS; ++t)
+    for (int t = DSPW_LOWPASS; t <= LAST_TYPE; ++t)
         for (int n = 1; n <= (t < DSPW_BANDPASS ? DSPW_MAX_ORDER : DSPW_MAX_ORDER / 2); ++n)
             for (size_t i = 0; i < sizeof ratios / sizeof *ratios; ++i) {
                 dspw_filter f;
@@ -449,14 +488,23 @@ static void test_phase_limit(void)
                 }
                 qsort(fr, 2 * M, sizeof *fr, cmp_double);
                 dspw_freqz(&f, fr, 2 * M, NULL, ph);
-                double max_step = 0.0;
-                for (int k = 1; k < 2 * M; ++k)
-                    max_step = fmax(max_step, fabs(ph[k] - ph[k - 1]));
+                /* BS: the N double zeros on the unit circle at f0 make one jump of +N pi there
+                 * (each section's real numerator phasor changes sign), as in the analog filter. */
+                double max_step = 0.0, notch_step = 0.0;
+                const double f0 = t == DSPW_BANDSTOP ? band_centre(&sp) : -1.0;
+                for (int k = 1; k < 2 * M; ++k) {
+                    if (fr[k - 1] < f0 && f0 <= fr[k])
+                        notch_step = ph[k] - ph[k - 1];
+                    else
+                        max_step = fmax(max_step, fabs(ph[k] - ph[k - 1]));
+                }
+                CHECK(t != DSPW_BANDSTOP || fabs(notch_step - n * PI) < 0.5 * PI,
+                      "BS N=%d fc/fs=%g: step at the notch %g rad", n, fc, notch_step);
                 CHECK(max_step < 0.5 * PI, "%s N=%d fc/fs=%g: phase step %g rad", type_name[t], n,
                       fc, max_step);
                 /* At f = 1e-9 fc and f = fs/2 (1 - 1e-9) the distance to the limit is O(N 1e-9). */
-                const double at0 = t == DSPW_LOWPASS ? 0.0 : n * 0.5 * PI;
-                const double atnyq = t == DSPW_HIGHPASS ? 0.0 : -n * 0.5 * PI;
+                const double at0 = t == DSPW_LOWPASS || t == DSPW_BANDSTOP ? 0.0 : n * 0.5 * PI;
+                const double atnyq = t == DSPW_HIGHPASS || t == DSPW_BANDSTOP ? 0.0 : -n * 0.5 * PI;
                 CHECK(fabs(ph[0] - at0) < 1e-6 * n, "%s N=%d fc/fs=%g: phase near DC %.9f deg",
                       type_name[t], n, fc, ph[0] * 180.0 / PI);
                 CHECK(fabs(ph[2 * M - 1] - atnyq) < 1e-6 * n, "%s N=%d fc/fs=%g: phase %.9f deg",
@@ -488,7 +536,8 @@ static void test_phase_any_grid(void)
     const spec cases[] = { { DSPW_LOWPASS, 48000.0, 10.0, 0, 6 }, { DSPW_LOWPASS, 1.0, 1e-3, 0, 32 },
                            { DSPW_LOWPASS, 1.0, 0.4999, 0, 32 }, { DSPW_HIGHPASS, 48000.0, 10.0, 0, 6 },
                            { DSPW_HIGHPASS, 1.0, 0.4999, 0, 32 }, { DSPW_BANDPASS, 48000.0, 10.0, 12.0, 8 },
-                           { DSPW_BANDPASS, 1.0, 0.49, 0.4999, 16 } };
+                           { DSPW_BANDPASS, 1.0, 0.49, 0.4999, 16 }, { DSPW_BANDSTOP, 48000.0, 10.0, 12.0, 8 },
+                           { DSPW_BANDSTOP, 1.0, 0.1, 0.3, 16 } };
     for (size_t c = 0; c < sizeof cases / sizeof *cases; ++c) {
         dspw_filter f;
         design(&f, &cases[c]);
@@ -506,7 +555,7 @@ static void test_phase_any_grid(void)
 }
 
 /* sum h = H(1) and s[n] = sum_{m <= n} h[m]; the step settles to H(1) (1 for LP, 0 for HP
- * and BP). */
+ * and BP, 1 for BS). */
 static void check_time_domain(const spec *sp, double h1)
 {
     enum { N = 8192 };
@@ -538,6 +587,8 @@ static void test_time_domain(void)
     check_time_domain(&(spec){ DSPW_HIGHPASS, 48000, 4800, 0, 5 }, 0.0);
     check_time_domain(&(spec){ DSPW_BANDPASS, 48000, 2400, 7200, 3 }, 0.0);
     check_time_domain(&(spec){ DSPW_BANDPASS, 48000, 2400, 7200, 4 }, 0.0);
+    check_time_domain(&(spec){ DSPW_BANDSTOP, 48000, 2400, 7200, 3 }, 1.0);
+    check_time_domain(&(spec){ DSPW_BANDSTOP, 48000, 2400, 7200, 4 }, 1.0);
 
     /* Block processing and in-place processing equal sample-by-sample. */
     dspw_filter f;

@@ -10,8 +10,8 @@ Notation: `fs` sampling frequency [Hz], `fc` cutoff [Hz], `N` order,
 ## 1. Scope and assumptions
 
 * Butterworth **low-pass** and **high-pass** (§10), `1 ≤ N ≤ 32`, `0 < fc < fs/2` (open interval).
-* Butterworth **band-pass** (§11) from a prototype of order `1 ≤ N ≤ 16`: final order `2N`,
-  `0 < f1 < f2 < fs/2`.
+* Butterworth **band-pass** (§11) and **band-stop** (§12) from a prototype of order
+  `1 ≤ N ≤ 16`: final order `2N`, `0 < f1 < f2 < fs/2`.
 * All arithmetic is IEEE-754 binary64 (`double`), round-to-nearest.
 * The realised filter is the cascade of second-order sections whose
   coefficients are stored in `dspw_filter`. Analysis functions (§5–§7) work
@@ -330,6 +330,59 @@ evaluates each side's bound on its own sections. scipy pairs the zeros as `(1, 2
 `(1, −2, 1)`, and evaluating those naively cancels near Nyquist and DC; our `(1, 0, −1)`
 does not. With our sections in both terms, a correct scipy result exceeded the bound by 5×
 near Nyquist.
+
+## 12. Band-stop
+
+The transform `q → B q / (q² + P0)` (same B, P0, w0 as §11) gives
+
+    |H(e^{jω})|² = 1 / (1 + x^{−2N}) = x^{2N} / (1 + x^{2N}),   x as in §11.
+
+So `|H| = −3.0103 dB` at f1 and f2, `|H| = 1` at DC and at Nyquist, and `H = 0` at f0.
+**The poles are those of the band-pass** (the same quadratic `q² − B s_k q + P0` appears,
+because `1/s_k = conj(s_k)` and the set of prototype poles is closed under conjugation).
+The 2N zeros are the N-fold pair `q = ±j w0`, i.e. `z = e^{±jω0}` on the unit circle.
+
+**Numerators.** The bilinear map of `q² + P0` is `(1 + P0)(1 − 2 c0 z⁻¹ + z⁻²)` with
+
+    c0 = cos ω0 = (1 − P0)/(1 + P0) = (1 − w0)(1 + w0)/(1 + P0)      (no cancellation).
+
+A section with analog poles of product `P` (`|q|²` for a pair, `P0` for the odd section)
+has DC gain `P0/P`. The numerator is normalised to unity DC gain per section:
+
+    H_k(z) = g_k (1 − 2 c0 z⁻¹ + z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²),   g_k = P (1 + P0) / (d_k P0).
+
+The cascade of the two sections from one prototype pole has `|q1|² |q2|² = P0²`. The
+product of all sections is therefore the same as with `g_k = (1 + P0)/d_k` everywhere.
+Per-section unity gain keeps each section's internal states at the signal's scale, and
+`test_dsp.c` checks it.
+
+`b0 = b2` exactly, so the zeros of each section have product exactly 1 and lie on the
+unit circle to the root formula's rounding (≤ 4ε). Their angle carries the rounding of
+c0, ≈ 16ε / sin ω0. The notch depth of the realised filter is therefore finite: at the
+exact f0, `|N_k|` is of the order of ε times its coefficients, so `−300 dB` or so rather
+than `−∞`. Frequencies within ≈ ε/sin ω0 of f0 are not resolved.
+
+**Phase.** The numerator phasor of each section is real (`Im = 2(b0 − b2) s c = 0` in the
+evaluator of §5), positive below f0 and negative above. Each section therefore jumps by
+`+π` at f0, and the cascade by `+Nπ`. This is the true phase of a filter with zeros on the
+unit circle; the analog prototype has the same jump. Elsewhere the phase is continuous:
+it runs from 0 at DC to `−N·90°` just below f0 and from `+N·90°` just above f0 to 0 at
+Nyquist.
+
+**Limitations.** Those of §11 for the poles. The numerator is not an exact multiple of
+g, so the unit bound adds `2 GAMMA (|b0| + |b1| + |b2|) / |N_k|` per section. This covers
+the rounding of b1 and the cancellation of the half-angle evaluation next to the notch.
+The edge term becomes `N dx / (|x| (1 + x^{2N}))`, the sensitivity of `ln|H|` to x,
+which grows without bound at f0, where the specification itself defines a zero.
+
+**scipy.** `lp2bs_zpk` (and `lp2bp_zpk`) computes the smaller root of
+`q² − a q + w0²` as `a − √(a² − w0²)`. This cancels when `B > 2 w0`, a band that is wide
+in the prewarped domain, such as `f = 23000…23999 Hz` at 48 kHz, where `B/2w0 ≈ 16`.
+Measured against the ideal in 80-bit arithmetic at that case (N = 6), our `|H|` is off by
+`2·10⁻¹⁶` and scipy's by `1.1·10⁻¹³`. The comparison adds `2 N ε max(1, (B/2w0)²)` for
+it. scipy's double-precision `sosfilt` on its own sections also adds up to `3·10⁻¹¹` to
+the impulse response there, so the design comparison in the time domain filters scipy's
+sections in long double.
 
 ## References
 

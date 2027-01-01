@@ -60,7 +60,7 @@ BANDS = [
 ]
 # (btype, fs, edges, prototype order)
 CASES = [(t, fs, (fc,), n) for t in ("lowpass", "highpass") for fs, fc, n in LP_HP] + \
-        [(t, fs, e, n) for t in ("bandpass",) for fs, e, n in BANDS]
+        [(t, fs, e, n) for t in ("bandpass", "bandstop") for fs, e, n in BANDS]
 NT = 4096
 failures = 0
 usage_max = {}
@@ -101,7 +101,8 @@ def ideal_abs(btype, fs, edges, n, f, scale=(1.0, 1.0)):
     w = [np.tan(np.pi * e / fs) * s for e, s in zip(edges, scale)]
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         u = {"lowpass": lambda: om / w[0], "highpass": lambda: w[0] / om,
-             "bandpass": lambda: (om ** 2 - w[0] * w[-1]) / ((w[-1] - w[0]) * om)}[btype]()
+             "bandpass": lambda: (om ** 2 - w[0] * w[-1]) / ((w[-1] - w[0]) * om),
+             "bandstop": lambda: (w[-1] - w[0]) * om / (om ** 2 - w[0] * w[-1])}[btype]()
         return 1.0 / np.sqrt(1.0 + np.abs(u) ** (2 * n))
 
 
@@ -122,6 +123,19 @@ def cutoff_terms(btype, fs, edges, n, f):
     return out
 
 
+def transform_terms(btype, fs, edges, n):
+    """Relative error of |H| from scipy's lp2bp_zpk / lp2bs_zpk: the smaller root of
+    q^2 - a q + w0^2 (|a| ~ B/2) is computed as a - sqrt(a^2 - w0^2), which cancels when
+    B > 2 w0 (a wide band in the prewarped domain), losing ~eps (B / 2 w0)^2 relative in
+    each of the N small poles. Their effect on ln|H| is <= 1 away from the poles; 2 is the
+    margin. Ours takes the product of the roots (docs/math.md section 11)."""
+    if len(edges) == 1:
+        return 0.0
+    w1, w2 = (np.tan(np.pi * e / fs) for e in edges)
+    r = (w2 - w1) / (2 * np.sqrt(w1 * w2))
+    return 2 * n * EPS * max(1.0, r * r)
+
+
 def section_terms(sos, f, fs):
     """First-order relative error bound of H at f:
     B(f) = GAMMA * sum_k [ (|b0|+|b1|+|b2|) / |N_k| + (1+|a1|+|a2|) / |D_k| ].
@@ -135,6 +149,23 @@ def section_terms(sos, f, fs):
         b += GAMMA * ((abs(s[0]) + abs(s[1]) + abs(s[2])) / np.maximum(num, 1e-300)
                       + (1 + abs(s[4]) + abs(s[5])) / np.maximum(den, 1e-300))
     return b
+
+
+def sosfilt_ld(sos, x):
+    """Transposed direct form II cascade in long double (80-bit on x86-64): the reference
+    impulse response of a design without double-precision filtering noise."""
+    y = np.array(x, dtype=np.longdouble)
+    for s in sos:
+        b0, b1, b2, _, a1, a2 = (np.longdouble(v) for v in s)
+        z1 = z2 = np.longdouble(0)
+        out = np.empty_like(y)
+        for i, v in enumerate(y):
+            w = b0 * v + z1
+            z1 = b1 * v - a1 * w + z2
+            z2 = b2 * v - a2 * w
+            out[i] = w
+        y = out
+    return y
 
 
 def match_roots(a, b):
@@ -180,19 +211,29 @@ for btype, fs, edges, n in CASES:
         sep = 2 * abs(pk.imag) if s[5] != 0 else 1.0
         bound_p.append(3 * GAMMA * (abs(s[4]) * abs(pk) + abs(s[5]) + 1) / max(sep, 1e-300))
     u_p = check("poles", tag, err_p, np.array(bound_p))
-    # Zeros are exact: N at z = +1 for HP and BP, the rest at z = -1; scipy agrees.
-    n_p1 = {"lowpass": 0, "highpass": n, "bandpass": n}[btype]
-    ok = len(zz) == len(p) and np.all(zz.imag == 0) and np.all(np.abs(zz.real) == 1)
-    ok = ok and np.sum(zz.real == 1) == n_p1 and np.sum(np.isclose(z_ref, 1)) == n_p1
-    if not ok:
-        failures += 1
-        print(f"FAIL {tag}: zeros not exactly at +-1 ({n_p1} at +1 expected)")
+    if btype == "bandstop":
+        # On the unit circle at e^{+-j om0}; both sides round cos om0 (~16 eps in ours,
+        # checked in test_dsp.c), so the angles agree to ~32 eps / sin om0.
+        om0 = np.angle(z_ref[np.argmax(z_ref.imag)])
+        if len(zz) != len(p) or np.max(np.abs(np.abs(zz) - 1)) > 4 * EPS:
+            failures += 1
+            print(f"FAIL {tag}: zeros not on the unit circle")
+        check("zeros", tag, match_roots(zz, z_ref), np.full(len(zz), 40 * EPS / np.sin(om0)))
+    else:
+        # Exact: N at z = +1 for HP and BP, the rest at z = -1; scipy agrees.
+        n_p1 = {"lowpass": 0, "highpass": n, "bandpass": n}[btype]
+        ok = len(zz) == len(p) and np.all(zz.imag == 0) and np.all(np.abs(zz.real) == 1)
+        ok = ok and np.sum(zz.real == 1) == n_p1 and np.sum(np.isclose(z_ref, 1)) == n_p1
+        if not ok:
+            failures += 1
+            print(f"FAIL {tag}: zeros not exactly at +-1 ({n_p1} at +1 expected)")
 
     f, db, ph = np.array(rows["freq"]).T
     h = 10.0 ** (db / 20.0) * np.exp(1j * ph)
     _, h_ref = signal.sosfreqz(sos_ref, worN=f, fs=fs)      # scipy design, scipy evaluation
     _, h_same = signal.sosfreqz(sos, worN=f, fs=fs)         # our design, scipy evaluation
     bnd = section_terms(sos, f, fs)
+    bnd_ref = section_terms(sos_ref, f, fs)
     # The engine reports |H| below -400 dB as -400 dB (DSPW_DB_FLOOR): compare above it.
     live = db > -400.0
     # design: two independent roundings of the same ideal filter -> B(f) |H| per side,
@@ -200,7 +241,8 @@ for btype, fs, edges, n in CASES:
     # Each side's B comes from its own sections: for band-pass scipy pairs the zeros as
     # (1, 2, 1) and (1, -2, 1), which cancel when evaluated near Nyquist or DC, while ours
     # are (1, 0, -1).
-    bnd_d = 2 * bnd + 2 * section_terms(sos_ref, f, fs) + cutoff_terms(btype, fs, edges, n, f)
+    scipy_terms = cutoff_terms(btype, fs, edges, n, f) + transform_terms(btype, fs, edges, n)
+    bnd_d = 2 * bnd + 2 * bnd_ref + scipy_terms
     u_h = check("H design", tag, np.abs(h - h_ref)[live], (bnd_d * np.abs(h_ref))[live])
     # arithmetic: same coefficients, so only evaluation errors (scipy's naive one dominates).
     u_e = check("H arith", tag, np.abs(h - h_same)[live], 2 * (bnd * np.abs(h_same))[live])
@@ -218,23 +260,33 @@ for btype, fs, edges, n in CASES:
         + [e - e * t_e for e in edges] + [e + (fs / 2 - e) * t_e for e in edges]))  # edges
     dense = dense[(dense >= 0) & (dense < fs / 2)]
     _, hd = signal.sosfreqz(sos_ref, worN=dense, fs=fs)
-    # |H| is monotonic on each side of the band, so the compared region |H| > 1e-5 is one
-    # interval; outside it scipy's own phase is rounding noise near the zeros. Unwrap only
-    # inside it.
+    # |H| is monotonic on each side of the band (BS: of the notch), so the compared region
+    # |H| > 1e-5 is one interval (BS: at most two, split by the notch); outside it scipy's
+    # own phase is rounding noise near the zeros. Unwrap inside each interval only.
     pre = np.abs(hd) > 1e-5
+    idx = np.flatnonzero(pre)
+    parts = np.split(idx, np.flatnonzero(np.diff(idx) != 1) + 1)
+    assert len(parts) <= (2 if btype == "bandstop" else 1), f"{tag}: |H| > 1e-5 splits"
     phd = np.full(len(dense), np.nan)
-    phd[pre] = np.unwrap(np.angle(hd[pre]))
-    assert np.all(np.diff(np.flatnonzero(pre)) == 1), f"{tag}: |H| > 1e-5 is not one interval"
-    assert np.max(np.abs(np.diff(phd[pre]))) < np.pi / 4, f"{tag}: reference grid too coarse"
-    ph_ref = phd[np.searchsorted(dense, f)]
-    dph = ph[sig] - ph_ref[sig]
+    lab = np.full(len(dense), -1)
+    for j, q in enumerate(parts):
+        phd[q] = np.unwrap(np.angle(hd[q]))
+        lab[q] = j
+    assert np.nanmax(np.abs(np.diff(phd))) < np.pi / 4, f"{tag}: reference grid too coarse"
+    ph_ref = phd[np.searchsorted(dense, f)][sig]
+    lab_f = lab[np.searchsorted(dense, f)][sig]
+    dph = ph[sig] - ph_ref
     # LP: the interval starts at DC, where both phases are 0, so they must agree exactly.
     # Otherwise the unwrapped reference starts at an arbitrary branch: remove ONE constant
-    # multiple of 2 pi; a spurious 2 pi jump inside the band would still fail. The absolute
-    # branch (limits at DC and fs/2) is checked in test_dsp.c.
+    # multiple of 2 pi per interval (BS: the notch jump of N pi is compared modulo 2 pi);
+    # a spurious 2 pi jump inside an interval would still fail. The absolute branch (limits
+    # at DC and fs/2, the notch jump) is checked in test_dsp.c.
     if btype != "lowpass":
-        dph -= 2 * np.pi * np.round(dph[0] / (2 * np.pi))
-    u_ph = check("phase", tag, np.abs(dph), 4 * bnd[sig])
+        for j in range(len(parts)):
+            m = lab_f == j
+            if np.any(m):
+                dph[m] -= 2 * np.pi * np.round(dph[m][0] / (2 * np.pi))
+    u_ph = check("phase", tag, np.abs(dph), 2 * (bnd + bnd_ref)[sig])
 
     # Time domain, arithmetic: same coefficients through scipy's sosfilt. Both run
     # TDF-II; rounding noise accumulates with the noise gain sum|h| of the cascade.
@@ -247,12 +299,17 @@ for btype, fs, edges, n in CASES:
     u_i = check("h arith", tag, np.max(np.abs(imp - imp_same)), 16 * EPS * len(sos) * gain * gain)
     u_s = check("step arith", tag, np.max(np.abs(stp - stp_same)),
                 16 * EPS * len(sos) * gain * gain * max(1.0, np.max(np.abs(stp_same))))
-    # Time domain, design: |dh[n]| <= mean over w of |dH|  (inverse DTFT).
-    imp_ref = signal.sosfilt(sos_ref, x)
+    # Time domain, design: |dh[n]| <= mean over w of |dH|  (inverse DTFT). scipy's design is
+    # filtered in long double: its own double-precision sosfilt adds noise that depends on
+    # its section pairing (3e-11 for BS f=23000,23999 N=6, 25x our arithmetic term).
+    imp_ref = sosfilt_ld(sos_ref, x).astype(float)
     _, hw = signal.sosfreqz(sos_ref, worN=8192, fs=fs)
     w = np.linspace(0, fs / 2, 8192, endpoint=False)
     u_id = check("h design", tag, np.max(np.abs(imp - imp_ref)),
-                 np.mean(4 * section_terms(sos, w, fs) * np.abs(hw)) + 16 * EPS * len(sos) * gain * gain)
+                 np.mean((2 * (section_terms(sos, w, fs) + section_terms(sos_ref, w, fs))
+                          + cutoff_terms(btype, fs, edges, n, w)
+                          + transform_terms(btype, fs, edges, n)) * np.abs(hw))
+                 + 16 * EPS * len(sos) * gain * gain)
     print(f"{tag:30s} used: poles {u_p:.1e} H {u_h:.1e} Harith {u_e:.1e} dB {u_db:.1e} "
           f"phase {u_ph:.1e} h {u_i:.1e} step {u_s:.1e} hdesign {u_id:.1e}")
 

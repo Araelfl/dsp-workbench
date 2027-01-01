@@ -114,6 +114,17 @@ static void bandpass_num(dspw_biquad *b, double bw, double d)
     b->b2 = -b->b0;
 }
 
+/* Band-stop numerator g (1 - 2 c0 z^-1 + z^-2): the bilinear map of q^2 + p0 is
+ * (1 + p0) (1 - 2 c0 z^-1 + z^-2) with c0 = cos om0 = (1 - p0) / (1 + p0). Dividing the
+ * section's (q - q1)(q - q2) = d (...) and normalising its DC gain p0 / P to 1 gives
+ * g = P (1 + p0) / (d p0). b0 == b2 exactly, so the zeros have product 1 (unit circle). */
+static void bandstop_num(dspw_biquad *b, double P, double p0, double c0, double d)
+{
+    b->b0 = P / p0 * ((1.0 + p0) / d);
+    b->b1 = -2.0 * c0 * b->b0;
+    b->b2 = b->b0;
+}
+
 /* sqrt of x + jy, principal branch, without cancellation. */
 static void csqrt_(double x, double y, double *re, double *im)
 {
@@ -143,6 +154,8 @@ static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, do
     /* Prewarped edges; the prototype q -> (q^2 + w0^2) / (bw q) puts the -3 dB points at both. */
     const double w1 = tan_pi(f1 / fs), w2 = tan_pi(f2 / fs);
     const double bw = w2 - w1, p0 = w1 * w2, w0 = sqrt(p0);
+    const double c0 = (1.0 - w0) * (1.0 + w0) / (1.0 + p0);
+    const int bp = type == DSPW_BANDPASS;
     dspw_filter r = { .type = type, .fs = fs, .fc = f1, .fc2 = f2, .proto_order = n, .order = 2 * n };
 
     /* Odd prototype: pole -1 gives q^2 + bw q + p0 = 0, i.e. S = -bw, P = p0 (the two poles
@@ -151,7 +164,10 @@ static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, do
         dspw_biquad *b = &r.sos[r.n_sections++];
         const double d = (1.0 + bw) + p0;
         band_den(b, d, (1.0 - w0) * (1.0 + w0), (1.0 - bw) + p0);
-        bandpass_num(b, bw, d);
+        if (bp)
+            bandpass_num(b, bw, d);
+        else
+            bandstop_num(b, p0, p0, c0, d);
     }
 
     /* Each prototype pole s_k in the upper half-plane gives the roots of q^2 - bw s_k q + p0:
@@ -172,7 +188,10 @@ static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, do
             dspw_biquad *b = &r.sos[r.n_sections++];
             const double d = (1.0 - qr) * (1.0 - qr) + qi * qi;
             band_den(b, d, (1.0 - m) * (1.0 + m), (1.0 + qr) * (1.0 + qr) + qi * qi);
-            bandpass_num(b, bw, d);
+            if (bp)
+                bandpass_num(b, bw, d);
+            else
+                bandstop_num(b, qr * qr + qi * qi, p0, c0, d);
         }
     }
 
@@ -183,4 +202,9 @@ static dspw_status band(dspw_filter *f, dspw_type type, double fs, double f1, do
 dspw_status dspw_butter_bandpass(dspw_filter *f, double fs, double f1, double f2, int order)
 {
     return band(f, DSPW_BANDPASS, fs, f1, f2, order);
+}
+
+dspw_status dspw_butter_bandstop(dspw_filter *f, double fs, double f1, double f2, int order)
+{
+    return band(f, DSPW_BANDSTOP, fs, f1, f2, order);
 }

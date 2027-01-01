@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Test helper: prints one design as plain text for tests/reference_scipy.py.
  * Usage: ref_dump type fs f1 f2 order n_freq n_time  < n_freq frequencies [Hz]
- *   type: lowpass | highpass | bandpass; f2 is ignored by low-pass and high-pass.
+ *   type: lowpass | highpass | bandpass | bandstop; f2 is ignored by low-pass and high-pass.
  */
 #include "dspw/dspw.h"
 
@@ -31,6 +31,8 @@ int main(int argc, char **argv)
         st = dspw_butter_highpass(&f, fs, fc, order);
     else if (!strcmp(type, "bandpass"))
         st = dspw_butter_bandpass(&f, fs, fc, f2, order);
+    else if (!strcmp(type, "bandstop"))
+        st = dspw_butter_bandstop(&f, fs, fc, f2, order);
     else {
         fprintf(stderr, "unknown type %s\n", type);
         return 2;

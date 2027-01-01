@@ -36,7 +36,8 @@ typedef struct {
 typedef enum {
     DSPW_LOWPASS = 0,
     DSPW_HIGHPASS,
-    DSPW_BANDPASS
+    DSPW_BANDPASS,
+    DSPW_BANDSTOP
 } dspw_type;
 
 /* One section:  H(z) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2).
@@ -48,7 +49,7 @@ typedef struct {
 /* Cascade of second-order sections (SOS). The overall response is the product of the
  * sections. LP and HP sections each have unity gain in the passband (at DC, at Nyquist);
  * band-pass sections have g = bw / |1 - q_k|^2, which gives the cascade unity gain at the
- * band centre (docs/math.md, section 11). */
+ * band centre (docs/math.md, section 11); band-stop sections have unity gain at DC. */
 typedef struct {
     dspw_type type;
     double fs;        /* sampling frequency [Hz] */
@@ -82,6 +83,11 @@ dspw_status dspw_butter_highpass(dspw_filter *f, double fs, double fc, int order
  * f0 = (fs/pi) atan(sqrt(tan(pi f1/fs) tan(pi f2/fs))), N zeros at z = +1 and N at z = -1.
  * Requires 0 < f1 < f2 < fs/2 and 1 <= N <= DSPW_MAX_ORDER/2; errors as dspw_butter_lowpass. */
 dspw_status dspw_butter_bandpass(dspw_filter *f, double fs, double f1, double f2, int order);
+
+/* Butterworth band-stop: the band-pass's poles, -3.0103 dB at f1 and f2, unity gain at DC and
+ * Nyquist, a double zero pair on the unit circle at the centre f0 (docs/math.md, section 12).
+ * Same arguments, limits and errors as dspw_butter_bandpass. */
+dspw_status dspw_butter_bandstop(dspw_filter *f, double fs, double f1, double f2, int order);
 
 /* Frequency response at n frequencies freq_hz[i] (Hz, any order, any value).
  * mag_db[i] = 20 log10 |H|, floored at DSPW_DB_FLOOR.
