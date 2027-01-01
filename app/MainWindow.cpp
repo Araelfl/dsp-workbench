@@ -5,6 +5,7 @@
 #include "dspw/dspw.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFontDatabase>
 #include <QFormLayout>
@@ -33,6 +34,10 @@ const QColor cPole(0xe0, 0x60, 0x5a);  // red
 const QColor cZero(0x5f, 0xb3, 0xe0);
 const QColor cStep(0x8f, 0xc9, 0x70);  // green
 const QColor cRef(0x7a, 0x80, 0x87);   // reference lines
+
+const char *const kTypeNames[] = { "Low-pass", "High-pass", "Band-pass", "Band-stop" };
+
+bool isBand(int type) { return type == DSPW_BANDPASS || type == DSPW_BANDSTOP; }
 
 QLabel *heading(const QString &text)
 {
@@ -77,18 +82,27 @@ void dspwApplyTheme(QApplication &app)
     app.setPalette(p);
 }
 
-std::vector<double> dspwFrequencyGrid(double fs, double fc)
+std::vector<double> dspwFrequencyGrid(double fs, double f1, double f2)
 {
-    // Linear grid merged with a log grid from fc/1000: the log part keeps the transition
-    // band resolved when fc << fs. Nyquist itself is excluded (zero of H).
+    // Linear grid merged with a log grid from f1/1000: the log part keeps the transition
+    // band resolved when f1 << fs. For a band, a linear part over [f1 - bw, f2 + bw] resolves
+    // narrow bands and the notch. DC and Nyquist are excluded: H is 0 there for some types
+    // and the phase of an exact zero is not its limit (docs/math.md sections 10, 11).
     std::vector<double> fr;
-    fr.reserve(2 * kFreqPoints);
-    const double fLo = 1e-3 * fc, ratio = std::log(0.5 * fs / fLo);
+    fr.reserve(3 * kFreqPoints);
+    const double half = 0.5 * fs, fLo = 1e-3 * f1, ratio = std::log(half / fLo);
     for (int i = 0; i < kFreqPoints; ++i) {
-        fr.push_back(0.5 * fs * i / kFreqPoints);
+        fr.push_back(half * (i + 0.5) / kFreqPoints);
         fr.push_back(fLo * std::exp(ratio * i / kFreqPoints));
     }
+    if (f2 > f1) {
+        const double bw = f2 - f1, lo = std::max(0.0, f1 - bw), hi = std::min(half, f2 + bw);
+        for (int i = 1; i < kFreqPoints; ++i)
+            fr.push_back(lo + (hi - lo) * i / kFreqPoints);
+    }
     std::sort(fr.begin(), fr.end());
+    fr.erase(std::remove_if(fr.begin(), fr.end(), [&](double f) { return !(f > 0.0 && f < half); }),
+             fr.end());
     return fr;
 }
 
@@ -99,6 +113,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     // Parameters. Keyboard tracking off: values apply on Enter / focus change / step,
     // so typing "48000" does not pass through fs = 4 and clamp fc.
+    type_ = new QComboBox;
+    for (const char *n : kTypeNames)
+        type_->addItem(QString::fromLatin1(n));
     fs_ = new QDoubleSpinBox;
     fs_->setRange(1.0, 1e9);
     fs_->setDecimals(3);
@@ -107,10 +124,14 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     fc_->setDecimals(3);
     fc_->setRange(0.001, 0.5 * fs_->value() - 0.001);
     fc_->setValue(1000.0);
+    fc2_ = new QDoubleSpinBox;
+    fc2_->setDecimals(3);
+    fc2_->setRange(0.001, 0.5 * fs_->value() - 0.001);
+    fc2_->setValue(2000.0);
     order_ = new QSpinBox;
     order_->setRange(1, DSPW_MAX_ORDER);
     order_->setValue(4);
-    for (QDoubleSpinBox *s : { fs_, fc_ }) {
+    for (QDoubleSpinBox *s : { fs_, fc_, fc2_ }) {
         s->setSuffix(QStringLiteral(" Hz"));
         s->setStepType(QAbstractSpinBox::AdaptiveDecimalStepType);
         s->setKeyboardTracking(false);
@@ -123,9 +144,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     auto *form = new QFormLayout;
     form->setLabelAlignment(Qt::AlignLeft);
+    form->addRow(QStringLiteral("Filter type"), type_);
     form->addRow(QStringLiteral("Sampling frequency  fs"), fs_);
     form->addRow(QStringLiteral("Cutoff (-3.01 dB)  fc"), fc_);
-    form->addRow(QStringLiteral("Order  N"), order_);
+    form->addRow(QStringLiteral("Upper edge (-3.01 dB)  f2"), fc2_);
+    form->addRow(QStringLiteral("Prototype order  N"), order_);
+    form_ = form;
 
     summary_ = new QLabel;
     summary_->setFont(mono);
@@ -133,7 +157,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     summary_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
 
     auto *left = new QVBoxLayout;
-    left->addWidget(heading(QStringLiteral("BUTTERWORTH LOW-PASS")));
+    title_ = heading(QString());
+    left->addWidget(title_);
     left->addLayout(form);
     left->addSpacing(12);
     left->addWidget(heading(QStringLiteral("DESIGN")));
@@ -194,21 +219,46 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     setCentralWidget(central);
 
     connect(fs_, &QDoubleSpinBox::valueChanged, this, [this](double fs) {
-        fc_->setMaximum(0.5 * fs - 0.001); // fc must stay strictly below Nyquist
+        fc_->setMaximum(0.5 * fs - 0.001); // edges must stay strictly below Nyquist
+        fc2_->setMaximum(0.5 * fs - 0.001);
         recompute();
     });
-    connect(fc_, &QDoubleSpinBox::valueChanged, this, [this] { recompute(); });
+    connect(type_, &QComboBox::currentIndexChanged, this, [this] {
+        updateFields();
+        recompute();
+    });
+    for (QDoubleSpinBox *s : { fc_, fc2_ })
+        connect(s, &QDoubleSpinBox::valueChanged, this, [this] { recompute(); });
     connect(order_, &QSpinBox::valueChanged, this, [this] { recompute(); });
+    updateFields();
     recompute();
 }
 
-void MainWindow::setParameters(double fs, double fc, int order)
+void MainWindow::updateFields()
+{
+    const int type = type_->currentIndex();
+    const bool band = isBand(type);
+    title_->setText(QStringLiteral("BUTTERWORTH %1").arg(QString::fromLatin1(kTypeNames[type]).toUpper()));
+    static_cast<QLabel *>(form_->labelForField(fc_))
+        ->setText(band ? QStringLiteral("Lower edge (-3.01 dB)  f1") : QStringLiteral("Cutoff (-3.01 dB)  fc"));
+    form_->labelForField(fc2_)->setVisible(band); // QFormLayout::setRowVisible needs Qt 6.4
+    fc2_->setVisible(band);
+    // final order 2N <= DSPW_MAX_ORDER for band filters
+    order_->setMaximum(band ? DSPW_MAX_ORDER / 2 : DSPW_MAX_ORDER);
+}
+
+void MainWindow::setParameters(double fs, double fc, int order, int type, double f2)
 {
     {
-        const QSignalBlocker b1(fs_), b2(fc_), b3(order_);
+        const QSignalBlocker b0(type_), b1(fs_), b2(fc_), b3(order_), b4(fc2_);
+        type_->setCurrentIndex(type);
+        updateFields();
         fs_->setValue(fs);
         fc_->setMaximum(0.5 * fs_->value() - 0.001);
+        fc2_->setMaximum(0.5 * fs_->value() - 0.001);
         fc_->setValue(fc);
+        if (f2 > 0.0)
+            fc2_->setValue(f2);
         order_->setValue(order);
     }
     recompute();
@@ -218,10 +268,17 @@ QString MainWindow::summaryText() const { return summary_->text(); }
 
 void MainWindow::recompute()
 {
-    const double fs = fs_->value(), fc = fc_->value();
-    const int order = order_->value();
+    const double fs = fs_->value(), fc = fc_->value(), f2 = fc2_->value();
+    const int type = type_->currentIndex(), proto = order_->value();
+    const bool band = isBand(type);
     dspw_filter f;
-    const dspw_status st = dspw_butter_lowpass(&f, fs, fc, order);
+    dspw_status st = DSPW_E_NULL;
+    switch (type) {
+    case DSPW_LOWPASS: st = dspw_butter_lowpass(&f, fs, fc, proto); break;
+    case DSPW_HIGHPASS: st = dspw_butter_highpass(&f, fs, fc, proto); break;
+    case DSPW_BANDPASS: st = dspw_butter_bandpass(&f, fs, fc, f2, proto); break;
+    case DSPW_BANDSTOP: st = dspw_butter_bandstop(&f, fs, fc, f2, proto); break;
+    }
     if (st != DSPW_OK && st != DSPW_E_UNSTABLE) {
         const QString msg = QStringLiteral("ERROR  %1").arg(dspw_status_string(st));
         summary_->setText(msg);
@@ -232,8 +289,8 @@ void MainWindow::recompute()
         return;
     }
 
-    // Frequency response on [0, fs/2): Nyquist itself is a zero of H (undefined phase).
-    const std::vector<double> fr = dspwFrequencyGrid(fs, fc);
+    const int order = f.order; // final order: N (LP/HP) or 2N (band)
+    const std::vector<double> fr = dspwFrequencyGrid(fs, fc, band ? f2 : 0.0);
     const int nf = int(fr.size());
     std::vector<double> db(nf), ph(nf);
     dspw_freqz(&f, fr.data(), fr.size(), db.data(), ph.data());
@@ -245,18 +302,23 @@ void MainWindow::recompute()
     const double half = 0.5 * fs, minus3 = -10.0 * std::log10(2.0);
     const double dbLo = -120.0, dbHi = 6.0;
     mag_->setRanges(std::pair(0.0, half), std::pair(dbLo, dbHi));
-    mag_->setSeries({
-        { QStringLiteral("-3.01 dB"), { { 0.0, minus3 }, { half, minus3 } }, cRef, PlotWidget::Style::Dashed },
-        { QStringLiteral("fc = %1 Hz").arg(fc, 0, 'g', 10), { { fc, dbLo }, { fc, dbHi } }, cRef,
-          PlotWidget::Style::Dashed },
-        { QStringLiteral("|H|"), magPts, cMag, PlotWidget::Style::Line },
-    });
+    const auto [phLo, phHi] = std::minmax_element(ph.begin(), ph.end());
+    QVector<PlotWidget::Series> magS = { { QStringLiteral("-3.01 dB"), { { 0.0, minus3 }, { half, minus3 } },
+                                           cRef, PlotWidget::Style::Dashed } };
+    QVector<PlotWidget::Series> phS;
+    for (const double e : band ? std::vector<double>{ fc, f2 } : std::vector<double>{ fc }) {
+        const QString name = QStringLiteral("%1 = %2 Hz")
+                                 .arg(band ? (e == fc ? "f1" : "f2") : "fc")
+                                 .arg(e, 0, 'g', 10);
+        magS.push_back({ name, { { e, dbLo }, { e, dbHi } }, cRef, PlotWidget::Style::Dashed });
+        phS.push_back({ QString(), { { e, *phLo * 180.0 / kPi }, { e, *phHi * 180.0 / kPi } }, cRef,
+                        PlotWidget::Style::Dashed });
+    }
+    magS.push_back({ QStringLiteral("|H|"), magPts, cMag, PlotWidget::Style::Line });
+    phS.push_back({ QStringLiteral("arg H"), phPts, cPhase, PlotWidget::Style::Line });
+    mag_->setSeries(magS);
     phase_->setRanges(std::pair(0.0, half), std::nullopt);
-    phase_->setSeries({
-        { QStringLiteral("fc"), { { fc, ph.front() * 180.0 / kPi }, { fc, ph.back() * 180.0 / kPi } },
-          cRef, PlotWidget::Style::Dashed },
-        { QStringLiteral("arg H"), phPts, cPhase, PlotWidget::Style::Line },
-    });
+    phase_->setSeries(phS);
 
     // Poles and zeros of the realised (stored) coefficients.
     dspw_complex roots[DSPW_MAX_ORDER];
@@ -290,22 +352,35 @@ void MainWindow::recompute()
     imp_->setRanges(std::pair(-0.5, nt - 0.5), std::nullopt);
     imp_->setSeries({ { QStringLiteral("h[n]"), hPts, cMag, PlotWidget::Style::Stem } });
     step_->setRanges(std::pair(-0.5, nt - 0.5), std::nullopt);
+    const double h1 = type == DSPW_LOWPASS || type == DSPW_BANDSTOP ? 1.0 : 0.0; // step settles to H(1)
     step_->setSeries({
-        { QStringLiteral("H(1) = 1"), { { 0.0, 1.0 }, { nt - 1.0, 1.0 } }, cRef, PlotWidget::Style::Dashed },
+        { QStringLiteral("H(1) = %1").arg(h1), { { 0.0, h1 }, { nt - 1.0, h1 } }, cRef, PlotWidget::Style::Dashed },
         { QStringLiteral("s[n]"), sPts, cStep, PlotWidget::Style::Stem },
     });
 
-    // Summary.
-    const double probe[2] = { 0.0, fc };
-    double pdb[2];
-    dspw_freqz(&f, probe, 2, pdb, nullptr);
+    // Summary. Probes: the passband reference (DC, Nyquist or the band centre f0), the
+    // edges, and for band-stop the notch at f0.
     const bool stable = st == DSPW_OK;
     const auto num = [](double v, int prec = 10) { return QString::number(v, 'g', prec); };
+    const double f0 = band ? fs / kPi * std::atan(std::sqrt(std::tan(kPi * fc / fs) * std::tan(kPi * f2 / fs))) : 0.0;
+    std::vector<std::pair<QString, double>> probes;
+    switch (type) {
+    case DSPW_LOWPASS: probes = { { "|H(0)|   ", 0.0 }, { "|H(fc)|  ", fc } }; break;
+    case DSPW_HIGHPASS: probes = { { "|H(fs/2)|", half }, { "|H(fc)|  ", fc } }; break;
+    case DSPW_BANDPASS: probes = { { "|H(f0)|  ", f0 }, { "|H(f1)|  ", fc }, { "|H(f2)|  ", f2 } }; break;
+    default: probes = { { "|H(0)|   ", 0.0 }, { "|H(f1)|  ", fc }, { "|H(f2)|  ", f2 }, { "|H(f0)|  ", f0 } };
+    }
     QStringList lines;
-    lines << QStringLiteral("method    bilinear, fc prewarped")
-          << QStringLiteral("fc/fs     %1").arg(num(fc / fs))
-          << QStringLiteral("Wc        %1 rad/s").arg(num(2.0 * fs * std::tan(kPi * fc / fs)))
-          << QStringLiteral("          = 2 fs tan(pi fc/fs)")
+    lines << QStringLiteral("method    bilinear, edges prewarped");
+    if (band)
+        lines << QStringLiteral("f1/fs     %1").arg(num(fc / fs)) << QStringLiteral("f2/fs     %1").arg(num(f2 / fs))
+              << QStringLiteral("f0        %1 Hz").arg(num(f0))
+              << QStringLiteral("          = fs/pi atan(sqrt(w1 w2))");
+    else
+        lines << QStringLiteral("fc/fs     %1").arg(num(fc / fs))
+              << QStringLiteral("Wc        %1 rad/s").arg(num(2.0 * fs * std::tan(kPi * fc / fs)))
+              << QStringLiteral("          = 2 fs tan(pi fc/fs)");
+    lines << QStringLiteral("order     N = %1 prototype, %2 final").arg(proto).arg(order)
           << QStringLiteral("sections  %1 (%2 biquad%3)")
                  .arg(f.n_sections)
                  .arg(order / 2)
@@ -314,10 +389,13 @@ void MainWindow::recompute()
           << QStringLiteral("status    %1").arg(stable ? QStringLiteral("STABLE")
                                                           : QStringLiteral("UNSTABLE (rounding)"))
           << QStringLiteral("max |p|   %1").arg(num(r, 15))
-          << QStringLiteral("1 - max|p| %1").arg(num(1.0 - r, 4))
-          << QStringLiteral("|H(0)|    %1 dB").arg(pdb[0], 0, 'f', 9)
-          << QStringLiteral("|H(fc)|   %1 dB").arg(pdb[1], 0, 'f', 9)
-          << QStringLiteral("time resp %1 samples").arg(nt);
+          << QStringLiteral("1 - max|p| %1").arg(num(1.0 - r, 4));
+    for (const auto &[name, fp] : probes) {
+        double pdb;
+        dspw_freqz(&f, &fp, 1, &pdb, nullptr);
+        lines << QStringLiteral("%1 %2 dB").arg(name).arg(pdb, 0, 'f', 9);
+    }
+    lines << QStringLiteral("time resp %1 samples").arg(nt);
     summary_->setText(lines.join('\n'));
     statusBar()->showMessage(stable ? QStringLiteral("Design OK")
                                     : QString::fromUtf8(dspw_status_string(st)));
